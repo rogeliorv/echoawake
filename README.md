@@ -3,7 +3,7 @@
 Stops an Amazon Echo used as a Windows Bluetooth speaker from saying **"Playing from &lt;your PC&gt;"**
 every time the computer makes a sound after a quiet spell.
 
-![Without EchoAwake, Windows closes the Bluetooth stream after silence and the Echo announces "Playing from PC" before the next sound. With EchoAwake, an inaudible signal keeps the stream open and sounds play directly.](docs/how-it-works.svg)
+![Without EchoAwake, Windows closes the Bluetooth stream after silence and the Echo announces "Playing from PC" before the next sound. With EchoAwake, an inaudible signal keeps the stream open and sounds play directly.](docs/how-it-works.png)
 
 ## The problem
 
