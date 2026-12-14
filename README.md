@@ -66,6 +66,8 @@ Use a single word without spaces.
   `playing on device N` and no repeated `closed` lines. Make sure the Echo is the output that `--list` marks.
 - **The Echo disconnects and reconnects.** EchoAwake reopens the stream by itself, checking every 10 seconds.
   The Echo still says "Now connected to…" when Bluetooth reconnects, which EchoAwake can't prevent.
+  After a power cut the Echo may come back paired but without audio. In that case, open Settings →
+  Bluetooth & devices, choose the Echo and press Connect. EchoAwake picks it up within about 10 seconds.
 
 ## Things to know
 
