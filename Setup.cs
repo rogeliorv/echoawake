@@ -24,7 +24,7 @@ interface IInstallationHost
     void Register(string root, bool startup);
     void Restore(Registration registration);
     void Unregister();
-    bool Stop(string executable);
+    bool Stop(string executable, Action stopped = null);
     void Start(string executable, string arguments);
 }
 
@@ -32,10 +32,12 @@ sealed class Installation
 {
     internal readonly string Root;
     readonly IInstallationHost host;
-    internal Installation(string root, IInstallationHost host)
+    readonly string maintenanceDirectory;
+    internal Installation(string root, IInstallationHost host, string maintenanceDirectory = null)
     {
         Root = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
         this.host = host;
+        this.maintenanceDirectory = maintenanceDirectory;
     }
 
     internal static string Quote(string value)
@@ -56,7 +58,8 @@ sealed class Installation
         get
         {
             string path = Path.Combine(Root, "device.txt");
-            if (File.Exists(path)) return File.ReadAllText(path).Trim();
+            string saved = EchoAwake.OptionalText(path);
+            if (saved != null) return saved.Trim();
             string startup = host.Capture().Startup;
             if (!String.IsNullOrEmpty(startup))
             {
@@ -91,7 +94,7 @@ sealed class Installation
         { stream.Write(bytes, 0, bytes.Length); stream.Flush(true); }
     }
 
-    static void Promote(string staged, string target)
+    internal static void Promote(string staged, string target)
     {
         if (File.Exists(target)) File.Replace(staged, target, null);
         else File.Move(staged, target);
@@ -106,14 +109,16 @@ sealed class Installation
 
     static string UniqueName() { return DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"); }
 
-    internal void Install(byte[] application, byte[] maintenance, string device, bool startup)
+    internal void Install(byte[] application, byte[] maintenance, string device, bool startup, string endpointId = null)
     {
         if (String.IsNullOrWhiteSpace(device) || device.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0)
             throw new ArgumentException("Choose an audio output, or enter part of its name.");
+        if (endpointId != null && (String.IsNullOrWhiteSpace(endpointId) || endpointId.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0))
+            throw new ArgumentException("The selected audio output is invalid. Click Refresh and select it again.");
         Registration previous = host.Capture();
         string transaction = Path.Combine(Root, "archive", UniqueName());
         Directory.CreateDirectory(transaction);
-        string[] names = { "EchoAwake.exe", "EchoAwake-Setup.exe", "device.txt" };
+        string[] names = { "EchoAwake.exe", "EchoAwake-Setup.exe", "device.txt", "endpoint.txt" };
         var existed = new HashSet<string>();
         foreach (string name in names)
         {
@@ -125,14 +130,18 @@ sealed class Installation
         WriteStaged(Path.Combine(transaction, "new-app"), application);
         WriteStaged(Path.Combine(transaction, "new-setup"), maintenance);
         WriteStaged(Path.Combine(transaction, "new-device"), new UTF8Encoding(false).GetBytes(device.Trim()));
+        if (endpointId != null) WriteStaged(Path.Combine(transaction, "new-endpoint"), new UTF8Encoding(false).GetBytes(endpointId + "\n" + device.Trim()));
         bool stopped = false;
         try
         {
-            stopped = host.Stop(executable);
+            stopped = host.Stop(executable, () => stopped = true);
             Promote(Path.Combine(transaction, "new-app"), executable);
             // An installed maintenance window can reinstall its own version without rewriting its loaded image.
             if (!SameBytes(setup, maintenance)) Promote(Path.Combine(transaction, "new-setup"), setup);
             Promote(Path.Combine(transaction, "new-device"), Path.Combine(Root, "device.txt"));
+            string endpointPath = Path.Combine(Root, "endpoint.txt");
+            if (endpointId != null) Promote(Path.Combine(transaction, "new-endpoint"), endpointPath);
+            else if (File.Exists(endpointPath)) File.Move(endpointPath, Path.Combine(transaction, "unused-endpoint"));
             host.Register(Root, startup);
             host.Start(executable, "--log");
         }
@@ -176,13 +185,14 @@ sealed class Installation
 
     internal string Uninstall()
     {
-        Environment.CurrentDirectory = Path.GetTempPath();
+        Environment.CurrentDirectory = UserStorage.MaintenanceDirectory(maintenanceDirectory);
         Registration previous = host.Capture();
         string archive = Path.Combine(Path.GetDirectoryName(Root), "EchoAwake-Archive", UniqueName());
-        bool stopped = host.Stop(Path.Combine(Root, "EchoAwake.exe"));
+        bool stopped = false;
         bool moved = false;
         try
         {
+            stopped = host.Stop(Path.Combine(Root, "EchoAwake.exe"), () => stopped = true);
             if (Directory.Exists(Root))
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(archive));
@@ -191,12 +201,19 @@ sealed class Installation
             host.Unregister();
             return moved ? archive : null;
         }
-        catch
+        catch (Exception failure)
         {
-            if (moved) Directory.Move(archive, Root);
-            host.Restore(previous);
-            if (stopped) host.Start(Path.Combine(Root, "EchoAwake.exe"), PreviousArguments(Path.Combine(Root, "EchoAwake.exe"), previous));
-            throw;
+            var errors = new List<Exception>();
+            Action<Action> attempt = action => { try { action(); } catch (Exception error) { errors.Add(error); } };
+            if (moved) attempt(() => Directory.Move(archive, Root));
+            attempt(() => host.Restore(previous));
+            if (stopped) attempt(() => host.Start(Path.Combine(Root, "EchoAwake.exe"), PreviousArguments(Path.Combine(Root, "EchoAwake.exe"), previous)));
+            if (errors.Count != 0)
+            {
+                errors.Insert(0, failure);
+                throw new IOException("Uninstall failed and could not fully restore the previous installation.", new AggregateException(errors));
+            }
+            throw new IOException("Uninstall failed. The previous installation was restored.", failure);
         }
     }
 
@@ -208,18 +225,27 @@ sealed class Installation
         for (int i = 0; i < bytes.Length; i++) if (existing[i] != bytes[i]) return false;
         return true;
     }
+
+    internal static void ReplaceBytes(string path, byte[] bytes)
+    {
+        string staged = path + ".restore-" + Guid.NewGuid().ToString("N");
+        WriteStaged(staged, bytes); Promote(staged, path);
+    }
 }
 
 sealed class WindowsInstallationHost : IInstallationHost
 {
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    readonly string uninstallKey, runValue, shortcut;
+    readonly string uninstallKey, runValue, shortcut, maintenanceDirectory, shortcutArchive;
 
-    internal WindowsInstallationHost(string suffix = "", string shortcutPath = null)
+    internal WindowsInstallationHost(string suffix = "", string shortcutPath = null, string maintenanceDirectory = null)
     {
         runValue = "EchoAwake" + suffix;
         uninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + runValue;
         shortcut = shortcutPath ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "EchoAwake.lnk");
+        this.maintenanceDirectory = maintenanceDirectory;
+        shortcutArchive = maintenanceDirectory == null ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EchoAwake-Archive") :
+            Path.Combine(maintenanceDirectory, "shortcut-archive");
     }
 
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int id);
@@ -260,26 +286,31 @@ sealed class WindowsInstallationHost : IInstallationHost
             key.SetValue("NoModify", 1, RegistryValueKind.DWord); key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
         }
         object shell = null, link = null;
+        string stagedShortcut = shortcut + ".stage-" + Guid.NewGuid().ToString("N") + ".lnk";
         try
         {
-            shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-            link = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { shortcut });
-            Type type = link.GetType();
-            type.InvokeMember("TargetPath", BindingFlags.SetProperty, null, link, new object[] { maintenance });
-            type.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, link, new object[] { Path.GetTempPath() });
-            type.InvokeMember("Description", BindingFlags.SetProperty, null, link, new object[] { "Manage or uninstall EchoAwake" });
-            type.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
+            try
+            {
+                shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+                link = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { stagedShortcut });
+                Type type = link.GetType();
+                type.InvokeMember("TargetPath", BindingFlags.SetProperty, null, link, new object[] { maintenance });
+                type.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, link, new object[] { UserStorage.MaintenanceDirectory(maintenanceDirectory) });
+                type.InvokeMember("Description", BindingFlags.SetProperty, null, link, new object[] { "Manage or uninstall EchoAwake" });
+                type.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
+            }
+            finally { if (link != null) Marshal.ReleaseComObject(link); if (shell != null) Marshal.ReleaseComObject(shell); }
+            Installation.Promote(stagedShortcut, shortcut);
         }
-        finally { if (link != null) Marshal.ReleaseComObject(link); if (shell != null) Marshal.ReleaseComObject(shell); }
+        finally { if (File.Exists(stagedShortcut)) File.Move(stagedShortcut, stagedShortcut + ".pending"); }
     }
 
     void ArchiveShortcut()
     {
         if (File.Exists(shortcut))
         {
-            string archive = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EchoAwake-Archive");
-            Directory.CreateDirectory(archive);
-            File.Move(shortcut, Path.Combine(archive, Guid.NewGuid().ToString("N") + ".lnk"));
+            Directory.CreateDirectory(shortcutArchive);
+            File.Move(shortcut, Path.Combine(shortcutArchive, Guid.NewGuid().ToString("N") + ".lnk"));
         }
     }
 
@@ -304,7 +335,7 @@ sealed class WindowsInstallationHost : IInstallationHost
         });
         attempt(() => {
             if (registration.Shortcut == null) ArchiveShortcut();
-            else if (!Installation.SameBytes(shortcut, registration.Shortcut)) File.WriteAllBytes(shortcut, registration.Shortcut);
+            else if (!Installation.SameBytes(shortcut, registration.Shortcut)) Installation.ReplaceBytes(shortcut, registration.Shortcut);
         });
         if (errors.Count != 0) throw new AggregateException("Some Windows entries could not be restored.", errors);
     }
@@ -317,7 +348,7 @@ sealed class WindowsInstallationHost : IInstallationHost
         Registry.CurrentUser.DeleteSubKeyTree(uninstallKey, false);
     }
 
-    public bool Stop(string executable)
+    public bool Stop(string executable, Action onStopped = null)
     {
         bool stopped = false;
         foreach (Process process in Process.GetProcessesByName("EchoAwake"))
@@ -334,6 +365,7 @@ sealed class WindowsInstallationHost : IInstallationHost
                     if (!TerminateProcess(handle, 0) && WaitForSingleObject(handle, 0) != 0) throw new Win32Exception(Marshal.GetLastWin32Error());
                     if (WaitForSingleObject(handle, 10000) != 0) throw new IOException("EchoAwake could not be stopped. Close it and retry.");
                     stopped = true;
+                    if (onStopped != null) onStopped();
                 }
                 finally { CloseHandle(handle); }
             }
@@ -357,8 +389,14 @@ class SetupWindow : Form
     readonly CheckBox startup = new CheckBox();
     readonly Label status = new Label();
     readonly Button install = new Button(), uninstall = new Button();
+    bool bindEndpoint, chooseDefault;
 
-    internal SetupWindow(Installation installation, IInstallationHost host, string initialDevice = null)
+    internal EchoAwake.AudioOutput ChosenOutput
+    {
+        get { return bindEndpoint && output.SelectedItem is EchoAwake.AudioOutput ? (EchoAwake.AudioOutput)output.SelectedItem : new EchoAwake.AudioOutput { Name = output.Text }; }
+    }
+
+    internal SetupWindow(Installation installation, IInstallationHost host, string initialDevice = null, bool forUninstall = false)
     {
         this.installation = installation; this.host = host;
         Text = "EchoAwake Setup"; Font = new Font("Segoe UI", 10);
@@ -371,6 +409,8 @@ class SetupWindow : Form
             Location = new Point(26, 74), Size = new Size(508, 52) });
         Controls.Add(new Label { Text = "Audio output", Location = new Point(26, 140), AutoSize = true });
         output.Location = new Point(26, 166); output.Size = new Size(406, 28); output.DropDownStyle = ComboBoxStyle.DropDown;
+        output.SelectionChangeCommitted += (sender, args) => { bindEndpoint = true; chooseDefault = false; };
+        output.TextUpdate += (sender, args) => { bindEndpoint = false; chooseDefault = false; };
         Controls.Add(output);
         var refresh = new Button { Text = "Refresh", Location = new Point(444, 164), Size = new Size(90, 31) };
         refresh.Click += (sender, args) => RefreshOutputs(); Controls.Add(refresh);
@@ -387,23 +427,49 @@ class SetupWindow : Form
         var license = new LinkLabel { Text = "MIT license", Location = new Point(168, 383), AutoSize = true };
         license.LinkClicked += (sender, args) => MessageBox.Show(this, EchoAwakeSetup.ResourceText("License"), "EchoAwake license");
         Controls.Add(license); AcceptButton = install;
+        chooseDefault = initialDevice == null && !File.Exists(Path.Combine(installation.Root, "EchoAwake.exe")) &&
+            !File.Exists(Path.Combine(installation.Root, "device.txt"));
         if (initialDevice != null) output.Text = initialDevice;
-        RefreshOutputs();
+        if (!forUninstall) RefreshOutputs();
+        else { install.Enabled = false; output.Enabled = false; status.Text = "Review the items below before uninstalling."; }
     }
 
     void RefreshOutputs()
     {
-        string selected = String.IsNullOrWhiteSpace(output.Text) ? installation.Device : output.Text;
-        output.Items.Clear();
+        EchoAwake.AudioOutput desired;
         try
         {
-            string[] names = EchoAwake.OutputNames(); output.Items.AddRange(names);
-            foreach (string name in names)
-                if (name.IndexOf(selected, StringComparison.OrdinalIgnoreCase) >= 0) { selected = name; break; }
-            status.Text = names.Length == 0 ? "Connect your Echo with Windows Bluetooth settings, then click Refresh.\r\nYou can also install now; EchoAwake will wait for it to connect." : "Choose your Echo, or enter part of its audio-output name.";
+            desired = bindEndpoint ? output.SelectedItem as EchoAwake.AudioOutput : null;
+            if (desired == null) desired = !String.IsNullOrWhiteSpace(output.Text) ? new EchoAwake.AudioOutput { Name = output.Text } :
+                EchoAwake.ReadSelection(installation.Root, installation.Device);
         }
-        catch (Exception error) { status.Text = "Audio outputs unavailable. You can install now and connect later.\r\n" + error.Message; }
-        output.Text = selected;
+        catch (InvalidDataException) { desired = new EchoAwake.AudioOutput { Name = "(Echo" }; chooseDefault = true; }
+        catch (Exception error)
+        {
+            if (!(error is IOException || error is UnauthorizedAccessException)) throw;
+            install.Enabled = false;
+            status.Text = "Saved audio settings could not be read. You can still uninstall.\r\nClose any application locking them, then click Refresh.";
+            return;
+        }
+        output.Items.Clear(); install.Enabled = true;
+        try
+        {
+            EchoAwake.AudioOutput[] outputs = EchoAwake.Outputs(); output.Items.AddRange(outputs);
+            int selected = EchoAwake.SelectOutput(outputs, desired);
+            bindEndpoint = !String.IsNullOrEmpty(desired.Id);
+            if (selected >= 0 && (bindEndpoint || chooseDefault))
+            { output.SelectedItem = outputs[selected]; bindEndpoint = true; chooseDefault = false; }
+            else if (bindEndpoint) { desired.Offline = true; output.Items.Add(desired); output.SelectedItem = desired; }
+            else output.Text = desired.Name;
+            status.Text = outputs.Length == 0 ? "Connect your Echo with Windows Bluetooth settings, then click Refresh.\r\nYou can also install now; EchoAwake will wait for it to connect." : "Choose your Echo, or enter part of its audio-output name.";
+        }
+        catch (Exception error)
+        {
+            bindEndpoint = !String.IsNullOrEmpty(desired.Id);
+            if (bindEndpoint) { desired.Offline = true; output.Items.Add(desired); output.SelectedItem = desired; }
+            else output.Text = desired.Name;
+            status.Text = "Audio outputs unavailable. You can install now and connect later.\r\n" + error.Message;
+        }
     }
 
     void InstallClicked(object sender, EventArgs args)
@@ -411,7 +477,10 @@ class SetupWindow : Form
         install.Enabled = false; uninstall.Enabled = false; UseWaitCursor = true;
         try
         {
-            installation.Install(EchoAwakeSetup.ResourceBytes("Application"), File.ReadAllBytes(Application.ExecutablePath), output.Text, startup.Checked);
+            var selected = ChosenOutput;
+            installation.Install(EchoAwakeSetup.ResourceBytes("Application"), File.ReadAllBytes(Application.ExecutablePath),
+                selected.Name, startup.Checked, selected.Id);
+            chooseDefault = false;
             status.Text = "Installed and running. Open EchoAwake from Start to manage it.";
             install.Text = "Update / apply"; uninstall.Enabled = true;
             MessageBox.Show(this, "EchoAwake is installed and running.\r\n\r\nYou can close this window. Open EchoAwake from Start to change settings or uninstall.",
@@ -463,15 +532,17 @@ static class EchoAwakeSetup
     }
     internal static string ResourceText(string name) { return Encoding.UTF8.GetString(ResourceBytes(name)); }
 
-    internal static bool RelaunchOutside(string root, string argument)
+    internal static bool RelaunchOutside(string root, string argument, string maintenanceDirectory = null)
     {
         string self = Path.GetFullPath(Application.ExecutablePath);
         if (!self.StartsWith(Path.GetFullPath(root).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) return false;
-        string outside = Path.Combine(Path.GetTempPath(), "EchoAwake-maintenance-" + Guid.NewGuid().ToString("N") + ".exe");
+        string handoff = Path.Combine(UserStorage.MaintenanceDirectory(maintenanceDirectory), "handoff-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(handoff);
+        string outside = Path.Combine(handoff, "EchoAwake-Setup.exe");
         File.Copy(self, outside);
-        Environment.CurrentDirectory = Path.GetTempPath();
+        Environment.CurrentDirectory = handoff;
         Process.Start(new ProcessStartInfo(outside, argument + " --wait-for " + Process.GetCurrentProcess().Id) {
-            UseShellExecute = false, WorkingDirectory = Path.GetTempPath()
+            UseShellExecute = false, WorkingDirectory = handoff
         });
         return true;
     }
@@ -496,13 +567,11 @@ static class EchoAwakeSetup
             }
             string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "EchoAwake");
             if (uninstall && RelaunchOutside(root, "--uninstall")) return 0;
-            bool created;
-            using (new Mutex(true, @"Global\EchoAwake.Setup." + System.Security.Principal.WindowsIdentity.GetCurrent().User.Value, out created))
+            using (UserStorage.AcquireSetupLock())
             {
-                if (!created) throw new IOException("Another EchoAwake setup window is open. Close it and retry.");
                 Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
                 var host = new WindowsInstallationHost();
-                using (var window = new SetupWindow(new Installation(root, host), host, device))
+                using (var window = new SetupWindow(new Installation(root, host), host, device, uninstall))
                 {
                     if (uninstall) window.Shown += (sender, eventArgs) => window.UninstallClicked();
                     Application.Run(window);

@@ -93,7 +93,11 @@ and logs into `%LOCALAPPDATA%\Programs\EchoAwake-Archive`. Files are archived ra
 | `--list` | Print the audio outputs and mark the one that would be used. Run as `EchoAwake.exe --list \| more`. |
 | `--log` | Write connects and disconnects to `EchoAwake.log` next to the exe. The installer turns this on. |
 
-Setup stores the selected output in `device.txt` next to the installed app. You can also preselect it when
+Choosing a listed output binds EchoAwake to that Windows audio endpoint; it waits for that output instead
+of switching to another speaker with a similar name. Typed names and older saved name matches retain
+their matching behavior. After removing and re-pairing an Echo, reselect it in Setup if it stays offline.
+
+Setup keeps the readable name in `device.txt` next to the installed app. You can also preselect it when
 building from source: `install.cmd --device "Kitchen"`. Names containing spaces are supported.
 
 ## Troubleshooting
@@ -108,6 +112,9 @@ building from source: `install.cmd --device "Kitchen"`. Names containing spaces 
   After a power cut the Echo may come back paired but without audio. In that case, open Settings →
   Bluetooth & devices, choose the Echo and press Connect. EchoAwake picks it up within about 10 seconds.
 
+- **Saved settings are locked or empty.** Explicit `--device` options still work. Background playback
+  retries unreadable settings rather than choosing a different speaker. Uninstall remains available;
+  Setup can repair empty settings once you choose an output.
 - **Audio becomes delayed.** The log includes the local buffer duration and any recovery errors. The local
   buffer duration is not a measurement of Bluetooth latency. After upgrading, EchoAwake uses the native
   WASAPI output path instead of the previous fixed-rate, two-second waveOut queue.
@@ -136,8 +143,8 @@ or a Bluetooth connection that drops entirely. After Bluetooth reconnects, it re
 
 - Windows does not go to sleep on its own while an audio stream is open. This suits a PC that stays on.
   On a laptop, sleep it by hand or uninstall EchoAwake through Windows Settings.
-- EchoAwake never opens the Echo's "Hands-Free" output, because that would switch the Echo into
-  low-quality call mode.
+- EchoAwake excludes outputs whose names identify them as "Hands-Free". Other applications using
+  a Bluetooth microphone can still make Windows switch to a lower-quality call profile.
 - Other Bluetooth speakers that announce or chime when audio starts can use it too, with `--device`.
 - It needs Windows 10 or 11 with the included .NET Framework 4.x runtime.
 
@@ -152,3 +159,8 @@ compiler. They cover PCM and floating-point mix formats, packet continuity, sign
 frame counters, native buffer writes and device-invalidation errors. Installer tests cover fresh installs,
 upgrades, rollback, Windows registration, exact-path process handling and archive-based removal in isolated
 test locations. Hardware playback and long-session Bluetooth latency require an actual Echo.
+
+## Security and validation
+
+See the [security review and known limitations](docs/SECURITY-REVIEW.md) for the reviewed scope, fixes,
+validation evidence and remaining platform constraints.

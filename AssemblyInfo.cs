@@ -1,4 +1,7 @@
 using System.Reflection;
+using System.Runtime.InteropServices;
+
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 [assembly: AssemblyTitle("EchoAwake")]
 [assembly: AssemblyProduct("EchoAwake")]
@@ -9,6 +12,6 @@ using System.Reflection;
 
 static class ReleaseInfo
 {
-    internal const string Version = "1.0.0";
+    internal const string Version = "1.0.1";
     internal const string Repository = "https://github.com/rogeliorv/echoawake";
 }

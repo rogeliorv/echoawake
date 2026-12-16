@@ -9,6 +9,9 @@ using System.Text;
 using System.Windows.Forms;
 using System.CodeDom.Compiler;
 using Microsoft.CSharp;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Threading.Tasks;
 
 static class SetupTests
 {
@@ -21,7 +24,7 @@ static class SetupTests
     sealed class FakeHost : IInstallationHost
     {
         internal Registration State = new Registration();
-        internal bool Running, FailRegister, FailStart, FailUnregister;
+        internal bool Running, FailRegister, FailStart, FailUnregister, FailStopAfterStopping;
         internal int Starts;
         internal string LastArguments;
         public Registration Capture()
@@ -42,7 +45,13 @@ static class SetupTests
             State = new Registration();
             if (FailUnregister) { FailUnregister = false; throw new IOException("simulated removal failure"); }
         }
-        public bool Stop(string executable) { bool previous = Running; Running = false; return previous; }
+        public bool Stop(string executable, Action stopped = null)
+        {
+            bool previous = Running; Running = false;
+            if (previous && stopped != null) stopped();
+            if (FailStopAfterStopping) { FailStopAfterStopping = false; throw new IOException("simulated partial stop"); }
+            return previous;
+        }
         public void Start(string executable, string arguments)
         {
             Starts++;
@@ -56,8 +65,14 @@ static class SetupTests
     static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr pointer);
     static int checks;
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateHardLink(string link, string target, IntPtr security);
     static void Assert(bool condition, string message) { checks++; if (!condition) throw new Exception(message); }
     static byte[] Bytes(string value) { return Encoding.UTF8.GetBytes(value); }
+    static Installation TestInstallation(string root, IInstallationHost host)
+    {
+        return new Installation(root, host, UserStorage.MaintenanceDirectory(Path.Combine(Path.GetDirectoryName(root), "maintenance")));
+    }
     static void ExpectFailure(Action action)
     {
         bool failed = false;
@@ -79,8 +94,9 @@ static class SetupTests
         string sentinelRoot = Path.Combine(sandbox, "sentinel"); Directory.CreateDirectory(sentinelRoot);
         string sentinelExe = Path.Combine(sentinelRoot, "EchoAwake.exe"); File.Copy(worker, sentinelExe);
         string shortcut = Path.Combine(sandbox, "test-shortcut.lnk");
-        var host = new WindowsInstallationHost(".Test-" + Guid.NewGuid().ToString("N"), shortcut);
-        var installation = new Installation(root, host);
+        var host = new WindowsInstallationHost(".Test-" + Guid.NewGuid().ToString("N"), shortcut,
+            UserStorage.MaintenanceDirectory(Path.Combine(sandbox, "native", "maintenance")));
+        var installation = TestInstallation(root, host);
         using (Process sentinel = Process.Start(new ProcessStartInfo(sentinelExe) { UseShellExecute = false, CreateNoWindow = true }))
         {
             try
@@ -117,10 +133,139 @@ static class SetupTests
         }
     }
 
-    internal static void Run()
+    static void SecurityAndSourceTests(string sandbox, string sourceRoot)
     {
+        string privateRoot = UserStorage.MaintenanceDirectory(Path.Combine(sandbox, "private-maintenance"));
+        string legacyName = @"Local\EchoAwake.LockRegression." + Guid.NewGuid().ToString("N");
+        string log = Path.Combine(sandbox, "regular.log");
+        UserStorage.AppendLog(log, "one"); UserStorage.AppendLog(log, "two");
+        Assert(File.ReadAllLines(log).Length == 2, "regular log appends normally");
+        string target = Path.Combine(sandbox, "personal.txt"); File.WriteAllText(target, "unchanged");
+        string alias = Path.Combine(sandbox, "linked.log");
+        if (CreateHardLink(alias, target, IntPtr.Zero))
+        {
+            ExpectFailure(() => UserStorage.AppendLog(alias, "must not append"));
+            Assert(File.ReadAllText(target) == "unchanged", "linked log cannot overwrite another file");
+        }
+        else Console.WriteLine("Hard-link check unavailable on this filesystem: " + Marshal.GetLastWin32Error());
+        string shortcut = Path.Combine(sandbox, "hardlink-shortcut.lnk");
+        string original = Path.Combine(sandbox, "original-shortcut.lnk");
+        var host = new WindowsInstallationHost(".LinkTest-" + Guid.NewGuid().ToString("N"), shortcut, privateRoot);
+        try
+        {
+            host.Register(Path.Combine(sandbox, "old-install"), false);
+            File.Move(shortcut, original);
+            byte[] originalBytes = File.ReadAllBytes(original);
+            if (CreateHardLink(shortcut, original, IntPtr.Zero))
+            {
+                host.Register(Path.Combine(sandbox, "new-install"), false);
+                Assert(Installation.SameBytes(original, originalBytes), "shortcut registration does not modify a hardlink target");
+            }
+        }
+        finally { host.Unregister(); }
+        using (UserStorage.AcquireSetupLock(privateRoot, legacyName))
+            ExpectFailure(() => { using (UserStorage.AcquireSetupLock(privateRoot, legacyName)) { } });
+        using (UserStorage.AcquireSetupLock(privateRoot, legacyName)) Assert(true, "setup lock can be reacquired");
+        using (new System.Threading.Mutex(false, legacyName))
+            ExpectFailure(() => { using (UserStorage.AcquireSetupLock(privateRoot, legacyName)) { } });
+        using (UserStorage.AcquireSetupLock(privateRoot, legacyName)) Assert(true, "legacy compatibility guard releases failed acquisition");
+        using (new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.ManualReset, legacyName))
+            using (UserStorage.AcquireSetupLock(privateRoot, legacyName)) Assert(true, "untrusted legacy object type cannot block private setup lock");
+        DirectorySecurity security = Directory.GetAccessControl(privateRoot);
+        Assert(security.AreAccessRulesProtected && WindowsIdentity.GetCurrent().User.Equals(security.GetOwner(typeof(SecurityIdentifier))),
+            "maintenance directory has protected current-user permissions");
+        if (sourceRoot == null) return;
+        string probeDirectory = Path.Combine(sandbox, "handoff-probe"); Directory.CreateDirectory(probeDirectory);
+        string probeSource = Path.Combine(probeDirectory, "Probe.cs");
+        File.WriteAllText(probeSource, @"
+using System;
+using System.IO;
+using System.Windows.Forms;
+class HandoffProbe {
+    [STAThread] static int Main(string[] args) {
+        if (args[0] == ""--probe-write"") {
+            File.WriteAllLines(args[1] + "".pending"", new[] { Application.ExecutablePath, Environment.CurrentDirectory });
+            File.Move(args[1] + "".pending"", args[1]);
+            return 0;
+        }
+        return EchoAwakeSetup.RelaunchOutside(Path.GetDirectoryName(Application.ExecutablePath),
+            ""--probe-write "" + Installation.Quote(args[1]), args[2]) ? 0 : 1;
+    }
+}");
+        string executable = Path.Combine(probeDirectory, "HandoffProbe.exe");
+        using (var compiler = new CSharpCodeProvider())
+        {
+            var options = new CompilerParameters { GenerateExecutable = true, OutputAssembly = executable,
+                CompilerOptions = "/target:winexe /main:HandoffProbe /win32manifest:" + Installation.Quote(Path.Combine(sourceRoot, "app.manifest")) };
+            options.ReferencedAssemblies.Add("System.dll"); options.ReferencedAssemblies.Add("System.Core.dll");
+            options.ReferencedAssemblies.Add("System.Windows.Forms.dll"); options.ReferencedAssemblies.Add("System.Drawing.dll");
+            var files = new List<string> { probeSource };
+            foreach (string name in new[] { "EchoAwake.cs", "Setup.cs", "UserStorage.cs", "AssemblyInfo.cs" }) files.Add(Path.Combine(sourceRoot, name));
+            CompilerResults result = compiler.CompileAssemblyFromFile(options, files.ToArray());
+            foreach (CompilerError error in result.Errors) if (!error.IsWarning) Console.Error.WriteLine(error);
+            Assert(!result.Errors.HasErrors, "private handoff probe builds");
+        }
+        string marker = Path.Combine(probeDirectory, "handoff.txt");
+        using (Process process = Process.Start(new ProcessStartInfo(executable, "--parent " + Installation.Quote(marker) + " " + Installation.Quote(privateRoot)) {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = probeDirectory }))
+        { Assert(process.WaitForExit(10000) && process.ExitCode == 0, "private handoff launches"); }
+        Assert(System.Threading.SpinWait.SpinUntil(() => File.Exists(marker), 10000), "private helper executes without a window");
+        string[] handoff = File.ReadAllLines(marker);
+        string trusted = privateRoot + Path.DirectorySeparatorChar;
+        Assert(handoff.Length == 2 && handoff[0].StartsWith(trusted, StringComparison.OrdinalIgnoreCase) &&
+            handoff[1].StartsWith(trusted, StringComparison.OrdinalIgnoreCase), "helper executable and working directory stay private");
+        string source = Path.Combine(sandbox, "source (review) & files"); Directory.CreateDirectory(source);
+        foreach (string name in new[] { "EchoAwake.cs", "Setup.cs", "UserStorage.cs", "AssemblyInfo.cs", "app.manifest", "LICENSE", "install.cmd" })
+            File.Copy(Path.Combine(sourceRoot, name), Path.Combine(source, name));
+        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("ComSpec"), "/d /c \"\"" + Path.Combine(source, "install.cmd") + "\" --build-only\"") {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = sandbox
+        };
+        using (Process process = Process.Start(start))
+        {
+            Task<string> stdout = Task.Factory.StartNew(() => process.StandardOutput.ReadToEnd());
+            Task<string> stderr = Task.Factory.StartNew(() => process.StandardError.ReadToEnd());
+            if (!process.WaitForExit(30000)) { process.Kill(); throw new IOException("Source wrapper test did not finish."); }
+            Assert(process.ExitCode == 0 && stdout.Result.Contains("Built installer: \""), "source build handles spaces, parentheses and ampersands: " + stderr.Result);
+        }
+        string applicationDirectory = Directory.GetDirectories(Path.Combine(source, "dist"), "source-*")[0];
+        string application = Path.Combine(applicationDirectory, "EchoAwake.exe");
+        string settings = Path.Combine(applicationDirectory, "device.txt"); File.WriteAllText(settings, " \r\n");
+        string[] output = RunConsole(application, "--list", 1);
+        Assert(output[1].Contains("Cannot list audio outputs:") && !output[1].Contains("Unhandled Exception"), "blank settings produce a controlled CLI error");
+        using (var locked = new FileStream(settings, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            output = RunConsole(application, "--device NoMatchingRegressionOutput --list", 1);
+            Assert(output[0].Contains("No output device matches") && output[1].Length == 0, "actual CLI override bypasses locked settings");
+            output = RunConsole(application, "--device \"\" --list", 2);
+            Assert(output[1].Contains("nonempty output name"), "empty CLI names are rejected before settings are read");
+        }
+    }
+
+    static string[] RunConsole(string executable, string arguments, int expectedExit)
+    {
+        using (Process process = Process.Start(new ProcessStartInfo(executable, arguments) {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true }))
+        {
+            Task<string> stdout = Task.Factory.StartNew(() => process.StandardOutput.ReadToEnd());
+            Task<string> stderr = Task.Factory.StartNew(() => process.StandardError.ReadToEnd());
+            if (!process.WaitForExit(30000)) { process.Kill(); throw new IOException("CLI regression did not finish."); }
+            Assert(process.ExitCode == expectedExit, "CLI exit code: " + stderr.Result);
+            return new[] { stdout.Result, stderr.Result };
+        }
+    }
+
+    internal static void Run(string sourceRoot)
+    {
+        Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
         string sandbox = Path.Combine(Path.GetTempPath(), "EchoAwake-installer-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(sandbox);
+        var outputs = new[] { new EchoAwake.AudioOutput { Name = "Backup Speakers (Echo Dot)", Id = "backup" },
+            new EchoAwake.AudioOutput { Name = "Speakers (Echo Dot)", Id = "chosen" } };
+        Assert(EchoAwake.SelectOutput(outputs, new EchoAwake.AudioOutput { Name = "Speakers (Echo Dot)" }) == 1, "exact output name outranks substring");
+        Assert(EchoAwake.SelectOutput(outputs, new EchoAwake.AudioOutput { Name = "Speakers (Echo Dot)", Id = "chosen" }) == 1, "chosen endpoint identity wins");
+        Assert(EchoAwake.SelectOutput(outputs, new EchoAwake.AudioOutput { Name = "Speakers (Echo Dot)", Id = "disconnected" }) == -1, "missing endpoint never retargets a different device");
+        outputs[0].Name = outputs[1].Name;
+        Assert(EchoAwake.SelectOutput(outputs, new EchoAwake.AudioOutput { Name = outputs[0].Name, Id = "chosen" }) == 1, "duplicate friendly names remain distinguishable");
         foreach (string value in new[] { "Echo", "Speakers (Echo Dot)", "", "a\"b", @"C:\a b\", @"x\\\" + '"' + "y" })
         {
             int count;
@@ -131,7 +276,7 @@ static class SetupTests
 
         var host = new FakeHost();
         host.State.Startup = "\"old.exe\" --log --device \"Kitchen speaker\"";
-        var installation = new Installation(Path.Combine(sandbox, "fresh", "EchoAwake"), host);
+        var installation = TestInstallation(Path.Combine(sandbox, "fresh", "EchoAwake"), host);
         Assert(installation.Device == "Kitchen speaker", "legacy device selection imported from Run arguments");
         installation.Install(Bytes("app-v1"), Bytes("setup-v1"), "Speakers (Echo Dot)", true);
         Assert(File.ReadAllText(Path.Combine(installation.Root, "EchoAwake.exe")) == "app-v1", "fresh application installed");
@@ -163,24 +308,63 @@ static class SetupTests
         Assert(host.State.Startup == null && host.State.Uninstall.Count == 0 && !host.Running, "uninstall removes registrations and process");
 
         var failedHost = new FakeHost { FailRegister = true };
-        var freshFailure = new Installation(Path.Combine(sandbox, "failed", "EchoAwake"), failedHost);
+        var freshFailure = TestInstallation(Path.Combine(sandbox, "failed", "EchoAwake"), failedHost);
         ExpectFailure(() => freshFailure.Install(Bytes("bad"), Bytes("bad"), "(Echo", true));
         Assert(!File.Exists(Path.Combine(freshFailure.Root, "EchoAwake.exe")) && failedHost.State.Uninstall.Count == 0, "fresh failure leaves no active install");
         bool invalid = false;
         try { freshFailure.Install(Bytes("bad"), Bytes("bad"), "\r\n", true); } catch (ArgumentException) { invalid = true; }
         Assert(invalid, "invalid device input rejected");
+        host = new FakeHost();
+        var partial = TestInstallation(Path.Combine(sandbox, "partial", "EchoAwake"), host);
+        partial.Install(Bytes("original"), Bytes("maintenance"), "Chosen", true, "endpoint-id");
+        Assert(EchoAwake.ReadSelection(partial.Root).Id == "endpoint-id", "selected endpoint identity persisted");
+        host.FailStopAfterStopping = true;
+        ExpectFailure(() => partial.Install(Bytes("replacement"), Bytes("new maintenance"), "Other", true));
+        Assert(host.Running && EchoAwake.ReadSelection(partial.Root).Id == "endpoint-id", "partial upgrade stop restores running worker and endpoint");
+        host.FailStopAfterStopping = true;
+        ExpectFailure(() => partial.Uninstall());
+        Assert(host.Running && Directory.Exists(partial.Root), "partial uninstall stop restores running worker");
+        using (var locked = new FileStream(Path.Combine(partial.Root, "device.txt"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert(EchoAwake.ResolveSelection(partial.Root, "Explicit output").Name == "Explicit output", "explicit CLI output bypasses locked settings");
+            bool settingsFailed = false;
+            try { EchoAwake.ReadSelection(partial.Root); } catch (IOException) { settingsFailed = true; }
+            Assert(settingsFailed, "unreadable settings must not silently target another device");
+            using (var window = new SetupWindow(partial, host, null, true))
+                Assert(window.Text == "EchoAwake Setup", "uninstall opens without reading locked settings");
+        }
+        File.WriteAllText(Path.Combine(partial.Root, "device.txt"), "Manual change");
+        Assert(EchoAwake.ReadSelection(partial.Root).Id == null, "manual name change clears stale endpoint binding");
+        using (var window = new SetupWindow(partial, host, "Manual change"))
+            Assert(window.ChosenOutput.Id == null && window.ChosenOutput.Name == "Manual change", "explicit name selection is not converted into endpoint binding");
+        EchoAwake.AudioOutput[] active = EchoAwake.Outputs();
+        if (active.Length != 0)
+        {
+            using (var window = new SetupWindow(partial, host, active[0].Name))
+                Assert(window.ChosenOutput.Id == null && window.ChosenOutput.Name == active[0].Name, "matching CLI preset stays in name mode");
+            File.WriteAllText(Path.Combine(partial.Root, "device.txt"), active[0].Name);
+            using (var window = new SetupWindow(partial, host))
+                Assert(window.ChosenOutput.Id == null && window.ChosenOutput.Name == active[0].Name, "saved name mode survives an ordinary refresh");
+        }
+        File.WriteAllText(Path.Combine(partial.Root, "device.txt"), " \r\n");
+        bool invalidSettings = false;
+        try { EchoAwake.ReadSelection(partial.Root); } catch (InvalidDataException) { invalidSettings = true; }
+        Assert(invalidSettings, "empty settings are reported without silently choosing another output");
+        using (var window = new SetupWindow(partial, host))
+            Assert(!String.IsNullOrWhiteSpace(window.ChosenOutput.Name), "setup can repair blank settings");
         string legacyRoot = Path.Combine(sandbox, "legacy", "EchoAwake"); Directory.CreateDirectory(legacyRoot);
         File.WriteAllText(Path.Combine(legacyRoot, "EchoAwake.exe"), "legacy app");
         var legacyHost = new FakeHost { Running = true, FailUnregister = true };
         legacyHost.State.Startup = Installation.Quote(Path.Combine(legacyRoot, "EchoAwake.exe")) + " --log --device \"Kitchen speaker\"";
-        var legacy = new Installation(legacyRoot, legacyHost);
+        var legacy = TestInstallation(legacyRoot, legacyHost);
         ExpectFailure(() => legacy.Uninstall());
         Assert(legacyHost.LastArguments == "--log --device \"Kitchen speaker\"" && legacyHost.Running, "failed legacy uninstall restarts original selected output");
+        SecurityAndSourceTests(sandbox, sourceRoot);
 
         string workingDirectory = Environment.CurrentDirectory;
         try { NativeIntegration(sandbox); } finally { Environment.CurrentDirectory = workingDirectory; }
-        Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
-        using (var window = new PreviewWindow(new Installation(Path.Combine(sandbox, "preview", "EchoAwake"), new FakeHost()), new FakeHost()))
+        Application.EnableVisualStyles();
+        using (var window = new PreviewWindow(TestInstallation(Path.Combine(sandbox, "preview", "EchoAwake"), new FakeHost()), new FakeHost()))
         using (var bitmap = new Bitmap(window.Width, window.Height))
         {
             window.ShowInTaskbar = false; window.StartPosition = FormStartPosition.Manual; window.Location = new Point(-32000, -32000);

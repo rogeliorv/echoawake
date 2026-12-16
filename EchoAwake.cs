@@ -17,6 +17,8 @@ static class EchoAwake
     interface IDeviceEnumerator
     {
         [PreserveSig] int EnumAudioEndpoints(int flow, uint mask, out IDeviceCollection devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IDevice device);
+        [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IDevice device);
     }
 
     [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -32,6 +34,7 @@ static class EchoAwake
         [PreserveSig] int Activate(ref Guid iid, uint context, IntPtr parameters,
             [MarshalAs(UnmanagedType.IUnknown)] out object instance);
         [PreserveSig] int OpenPropertyStore(uint access, out IPropertyStore store);
+        [PreserveSig] int GetId(out IntPtr id);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -84,7 +87,7 @@ static class EchoAwake
     static void Log(string message)
     {
         if (logPath == null) return;
-        try { File.AppendAllText(logPath, DateTime.Now.ToString("s") + " " + message + Environment.NewLine); }
+        try { UserStorage.AppendLog(logPath, DateTime.Now.ToString("s") + " " + message); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
@@ -103,12 +106,18 @@ static class EchoAwake
         finally { PropVariantClear(ref value); Release(store); }
     }
 
-    static IDevice SelectDevice(string match, bool list, out string selectedName, List<string> outputNames = null)
+    internal sealed class AudioOutput
+    {
+        internal string Name, Id;
+        internal bool Offline { get; set; }
+        public override string ToString() { return Name + (Offline ? " (not connected)" : ""); }
+    }
+
+    internal static AudioOutput[] Outputs()
     {
         IDeviceEnumerator enumerator = null;
         IDeviceCollection devices = null;
-        IDevice selected = null;
-        selectedName = null;
+        var outputs = new List<AudioOutput>();
         try
         {
             enumerator = (IDeviceEnumerator)new DeviceEnumerator();
@@ -122,14 +131,12 @@ static class EchoAwake
                 {
                     Check(devices.Item(i, out device));
                     string name = FriendlyName(device);
-                    bool pick = selected == null && name.IndexOf(match, StringComparison.OrdinalIgnoreCase) >= 0 &&
-                        name.IndexOf("Hands", StringComparison.OrdinalIgnoreCase) < 0;
-                    if (outputNames != null && name.IndexOf("Hands", StringComparison.OrdinalIgnoreCase) < 0) outputNames.Add(name);
-                    if (list && outputNames == null) Console.WriteLine((pick ? "* " : "  ") + i + "  " + name);
-                    if (pick)
+                    if (name.IndexOf("Hands", StringComparison.OrdinalIgnoreCase) < 0)
                     {
-                        selected = device; selectedName = name; device = null;
-                        if (!list) return selected;
+                        IntPtr id;
+                        Check(device.GetId(out id));
+                        try { outputs.Add(new AudioOutput { Name = name, Id = Marshal.PtrToStringUni(id) }); }
+                        finally { Marshal.FreeCoTaskMem(id); }
                     }
                 }
                 catch (Exception error)
@@ -139,19 +146,67 @@ static class EchoAwake
                 }
                 finally { Release(device); }
             }
-            return selected;
+            return outputs.ToArray();
         }
-        catch { Release(selected); throw; }
         finally { Release(devices); Release(enumerator); }
     }
 
-    internal static string[] OutputNames()
+    internal static int SelectOutput(AudioOutput[] outputs, AudioOutput desired)
     {
-        var names = new List<string>();
-        string selected;
-        IDevice device = SelectDevice("", true, out selected, names);
-        Release(device);
-        return names.ToArray();
+        for (int i = 0; i < outputs.Length; i++)
+            if (!String.IsNullOrEmpty(desired.Id) && String.Equals(outputs[i].Id, desired.Id, StringComparison.Ordinal)) return i;
+        if (!String.IsNullOrEmpty(desired.Id)) return -1;
+        for (int i = 0; i < outputs.Length; i++)
+            if (String.Equals(outputs[i].Name, desired.Name, StringComparison.OrdinalIgnoreCase)) return i;
+        for (int i = 0; i < outputs.Length; i++)
+            if (outputs[i].Name.IndexOf(desired.Name, StringComparison.OrdinalIgnoreCase) >= 0) return i;
+        return -1;
+    }
+
+    internal static string OptionalText(string path)
+    {
+        try { return File.ReadAllText(path); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+
+    internal static AudioOutput ReadSelection(string directory, string fallback = "(Echo")
+    {
+        string name = OptionalText(Path.Combine(directory, "device.txt"));
+        name = name == null ? fallback : name.Trim();
+        if (String.IsNullOrWhiteSpace(name)) throw new InvalidDataException("The saved audio output is empty. Open EchoAwake Setup to choose an output.");
+        var result = new AudioOutput { Name = name };
+        string endpoint = OptionalText(Path.Combine(directory, "endpoint.txt"));
+        if (endpoint != null)
+        {
+            string[] parts = endpoint.Split(new[] { '\n' }, 2);
+            if (parts.Length != 2 || String.IsNullOrWhiteSpace(parts[0])) throw new InvalidDataException("The saved output identity is invalid. Open EchoAwake Setup to choose an output.");
+            if (parts[1].Trim() == name) result.Id = parts[0].Trim();
+        }
+        return result;
+    }
+
+    internal static AudioOutput ResolveSelection(string directory, string explicitName)
+    {
+        return explicitName == null ? ReadSelection(directory) : new AudioOutput { Name = explicitName };
+    }
+
+    static IDevice SelectDevice(AudioOutput desired, bool list, out string selectedName)
+    {
+        AudioOutput[] outputs = Outputs();
+        int selected = SelectOutput(outputs, desired);
+        selectedName = selected < 0 ? desired.Name : outputs[selected].Name;
+        if (list)
+            for (int i = 0; i < outputs.Length; i++) Console.WriteLine((i == selected ? "* " : "  ") + i + "  " + outputs[i].Name);
+        if (selected < 0) return null;
+        IDeviceEnumerator enumerator = (IDeviceEnumerator)new DeviceEnumerator();
+        try
+        {
+            IDevice device;
+            Check(enumerator.GetDevice(outputs[selected].Id, out device));
+            return device;
+        }
+        finally { Release(enumerator); }
     }
 
     internal sealed class SignalFormat
@@ -264,9 +319,7 @@ static class EchoAwake
     [MTAThread]
     static int Main(string[] args)
     {
-        string settings = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "device.txt");
-        string match = File.Exists(settings) ? File.ReadAllText(settings).Trim() : "(Echo";
-        if (String.IsNullOrWhiteSpace(match)) match = "(Echo";
+        string match = null;
         bool list = false;
         for (int i = 0; i < args.Length; i++)
         {
@@ -275,14 +328,24 @@ static class EchoAwake
             else if (args[i] == "--log") logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "EchoAwake.log");
             else { Console.Error.WriteLine("usage: EchoAwake [--device <text>] [--log] [--list]"); return 2; }
         }
+        if (match != null && String.IsNullOrWhiteSpace(match)) { Console.Error.WriteLine("--device needs a nonempty output name."); return 2; }
         if (list)
         {
-            string name;
-            IDevice device = SelectDevice(match, true, out name);
-            bool found = device != null;
-            Release(device);
-            if (!found) Console.WriteLine("No output device matches \"" + match + "\". Use --device <part of the name>.");
-            return found ? 0 : 1;
+            try
+            {
+                AudioOutput desired = ResolveSelection(AppDomain.CurrentDomain.BaseDirectory, match);
+                string name;
+                IDevice device = SelectDevice(desired, true, out name);
+                bool found = device != null;
+                Release(device);
+                if (!found) Console.WriteLine("No output device matches \"" + name + "\". Use --device <part of the name>.");
+                return found ? 0 : 1;
+            }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException || error is ExternalException)) throw;
+                Console.Error.WriteLine("Cannot list audio outputs: " + error.Message); return 1;
+            }
         }
         bool created;
         using (new Mutex(true, @"Local\EchoAwake", out created))
@@ -294,12 +357,13 @@ static class EchoAwake
                 try
                 {
                     string name;
-                    device = SelectDevice(match, false, out name);
+                    AudioOutput desired = ResolveSelection(AppDomain.CurrentDomain.BaseDirectory, match);
+                    device = SelectDevice(desired, false, out name);
                     if (device != null) { Log("playing on " + name); Play(device); }
                 }
                 catch (Exception error)
                 {
-                    if (!(error is ExternalException || error is IOException || error is NotSupportedException)) throw;
+                    if (!(error is ExternalException || error is IOException || error is InvalidDataException || error is NotSupportedException || error is UnauthorizedAccessException)) throw;
                     Log("audio recovery: " + error.Message + " (0x" + error.HResult.ToString("X8") + ")");
                 }
                 finally { Release(device); }
