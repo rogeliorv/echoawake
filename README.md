@@ -37,25 +37,53 @@ audio. Other applications share the output normally. This limits EchoAwake's own
 measure or guarantee the Echo's end-to-end Bluetooth latency.
 
 The idea comes from [Sound Keeper](https://github.com/vrubleg/soundkeeper), which keeps any audio device
-awake. EchoAwake is a separate, minimal reimplementation for this one problem: a single C# file you can read
-in a few minutes, built on your own PC with the compiler that ships with Windows. You download no binaries.
+awake. EchoAwake is a separate, minimal reimplementation for this one problem: a small C# application
+using only Windows audio APIs. Download the installer below, or build it locally
+with the compiler that ships with Windows.
 
-## Install
+## Download and install
 
-1. Download this repository (Code → Download ZIP) and unzip it, or `git clone` it.
-2. Pair and connect your Echo to the PC as usual. In the Alexa app, use Devices → your Echo → Bluetooth Devices → Pair a new device, or say "Alexa, pair".
-3. Double-click `install.cmd`.
+**[Download EchoAwake for Windows](https://github.com/rogeliorv/echoawake/releases/latest/download/EchoAwake-Setup.exe)**
 
-The installer builds `EchoAwake.exe` into `%LOCALAPPDATA%\Programs\EchoAwake`, prints the audio outputs with
-the chosen one marked `*`, starts EchoAwake and adds it to your sign-in programs (no admin rights needed).
-To upgrade, run `install.cmd` again.
+1. Pair and connect the Echo in Windows Bluetooth settings.
+2. Open **EchoAwake-Setup.exe**, choose your Echo audio output, and click **Install**.
+3. Close the setup window. EchoAwake runs quietly in the background.
 
-To check that it works, leave the PC silent for a couple of minutes, then play a sound. The Echo should play it
-without the announcement.
+The installer works offline and needs no administrator access. It installs for your account in
+`%LOCALAPPDATA%\Programs\EchoAwake`, adds an EchoAwake shortcut to Start, and offers a **Start when I sign in**
+checkbox. Open **EchoAwake** from Start to change the output or startup setting. To upgrade, download and
+run the new installer; previous program files are archived and existing device selection is retained.
+
+One AnyCPU download covers 32-bit and 64-bit Windows 10/11 with the included .NET Framework runtime.
+Windows 11 on Arm is expected to work through emulation but has not been tested on Arm hardware.
+
+### Download verification and Windows warnings
+
+Releases include **SHA256SUMS.txt**. In PowerShell, run `Get-FileHash .\EchoAwake-Setup.exe -Algorithm SHA256`
+and compare its hash with that file to verify the downloaded bytes.
+
+The installer is currently unsigned. Windows SmartScreen may show a warning, and Smart App Control or
+organization policy may block it. Verify the source and download before deciding whether to run it; this
+project does not ask you to disable Windows security. Building from source is also available below.
+
+### Build and install from source
+
+Download the repository ZIP from **Code → Download ZIP**, extract it, then double-click **install.cmd**.
+It builds the app and installer locally using Windows' built-in C# compiler, then opens the same setup window.
+No SDK, package manager or external libraries are downloaded. You can also run
+`powershell -NoProfile -File build.ps1`; output is placed in `dist/<version>/`.
+
+To check playback, leave the PC silent for a couple of minutes, then play a sound. The Echo should play it
+without the playback-start announcement.
 
 ## Uninstall
 
-Double-click `uninstall.cmd`. It stops EchoAwake, removes it from sign-in, and deletes its folder.
+Open **Settings → Apps → Installed apps → EchoAwake → Uninstall**, or open **EchoAwake** from Start and click
+**Uninstall**. On Windows 10, use **Apps & features**. The source checkout's **uninstall.cmd** also opens the
+uninstaller, including for older source-built installations.
+
+After confirmation, EchoAwake stops, removes its sign-in and Windows app entries, and moves its program files
+and logs into `%LOCALAPPDATA%\Programs\EchoAwake-Archive`. Files are archived rather than deleted.
 
 ## Options
 
@@ -65,14 +93,14 @@ Double-click `uninstall.cmd`. It stops EchoAwake, removes it from sign-in, and d
 | `--list` | Print the audio outputs and mark the one that would be used. Run as `EchoAwake.exe --list \| more`. |
 | `--log` | Write connects and disconnects to `EchoAwake.log` next to the exe. The installer turns this on. |
 
-Pass options to the installer and they are kept for every start, for example `install.cmd --device Kitchen`.
-Use a single word without spaces.
+Setup stores the selected output in `device.txt` next to the installed app. You can also preselect it when
+building from source: `install.cmd --device "Kitchen"`. Names containing spaces are supported.
 
 ## Troubleshooting
 
-- **The installer says no device matches.** Your Echo is not connected, or Windows names it differently
+- **My Echo is not listed.** Your Echo is not connected, or Windows names it differently
   (for example, Windows uses a different language).
-  Run `install.cmd --device <part of the name>` using a word from the `--list` output.
+  Open EchoAwake from Start, connect the speaker and click **Refresh**, or enter part of its output name.
 - **Still hearing "Playing from".** Open `%LOCALAPPDATA%\Programs\EchoAwake\EchoAwake.log`. It should show
   `WASAPI started` and no repeated `audio recovery` lines. Make sure the Echo is the output that `--list` marks.
 - **The Echo disconnects and reconnects.** EchoAwake reopens the stream by itself, checking every 10 seconds.
@@ -107,11 +135,11 @@ or a Bluetooth connection that drops entirely. After Bluetooth reconnects, it re
 ## Things to know
 
 - Windows does not go to sleep on its own while an audio stream is open. This suits a PC that stays on.
-  On a laptop, sleep it by hand or run `uninstall.cmd`.
+  On a laptop, sleep it by hand or uninstall EchoAwake through Windows Settings.
 - EchoAwake never opens the Echo's "Hands-Free" output, because that would switch the Echo into
   low-quality call mode.
 - Other Bluetooth speakers that announce or chime when audio starts can use it too, with `--device`.
-- It needs Windows 10 or 11 with .NET Framework 4, which is built in.
+- It needs Windows 10 or 11 with the included .NET Framework 4.x runtime.
 
 ## License
 
@@ -120,5 +148,7 @@ MIT. See [LICENSE](LICENSE).
 ## Development
 
 Run `powershell -NoProfile -File tests/run.ps1` to build and run the signal tests with Windows' built-in
-compiler. They cover PCM and floating-point mix formats, packet continuity, signal levels, and long-running
-frame counters, plus native buffer writes and device-invalidation errors. Hardware playback and long-session Bluetooth latency require testing with an actual Echo.
+compiler. They cover PCM and floating-point mix formats, packet continuity, signal levels, long-running
+frame counters, native buffer writes and device-invalidation errors. Installer tests cover fresh installs,
+upgrades, rollback, Windows registration, exact-path process handling and archive-based removal in isolated
+test locations. Hardware playback and long-session Bluetooth latency require an actual Echo.

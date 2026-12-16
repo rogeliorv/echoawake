@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -102,7 +103,7 @@ static class EchoAwake
         finally { PropVariantClear(ref value); Release(store); }
     }
 
-    static IDevice SelectDevice(string match, bool list, out string selectedName)
+    static IDevice SelectDevice(string match, bool list, out string selectedName, List<string> outputNames = null)
     {
         IDeviceEnumerator enumerator = null;
         IDeviceCollection devices = null;
@@ -123,7 +124,8 @@ static class EchoAwake
                     string name = FriendlyName(device);
                     bool pick = selected == null && name.IndexOf(match, StringComparison.OrdinalIgnoreCase) >= 0 &&
                         name.IndexOf("Hands", StringComparison.OrdinalIgnoreCase) < 0;
-                    if (list) Console.WriteLine((pick ? "* " : "  ") + i + "  " + name);
+                    if (outputNames != null && name.IndexOf("Hands", StringComparison.OrdinalIgnoreCase) < 0) outputNames.Add(name);
+                    if (list && outputNames == null) Console.WriteLine((pick ? "* " : "  ") + i + "  " + name);
                     if (pick)
                     {
                         selected = device; selectedName = name; device = null;
@@ -141,6 +143,15 @@ static class EchoAwake
         }
         catch { Release(selected); throw; }
         finally { Release(devices); Release(enumerator); }
+    }
+
+    internal static string[] OutputNames()
+    {
+        var names = new List<string>();
+        string selected;
+        IDevice device = SelectDevice("", true, out selected, names);
+        Release(device);
+        return names.ToArray();
     }
 
     internal sealed class SignalFormat
@@ -253,7 +264,9 @@ static class EchoAwake
     [MTAThread]
     static int Main(string[] args)
     {
-        string match = "(Echo";
+        string settings = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "device.txt");
+        string match = File.Exists(settings) ? File.ReadAllText(settings).Trim() : "(Echo";
+        if (String.IsNullOrWhiteSpace(match)) match = "(Echo";
         bool list = false;
         for (int i = 0; i < args.Length; i++)
         {

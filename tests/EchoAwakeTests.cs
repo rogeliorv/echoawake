@@ -89,6 +89,7 @@ static class EchoAwakeTests
         format.Fill(late, 0, start);
     }
 
+    [STAThread]
     static int Main()
     {
         foreach (int rate in new[] { 44100, 48000, 96000 })
@@ -137,6 +138,7 @@ static class EchoAwakeTests
             Assert(invalidated && position == 480 && buffer.Submissions == 2, "submit invalidation must trigger recovery");
         }
         Console.WriteLine("PASS: " + checks + " checks; 90 formats, continuity, levels, 72-hour phase and device invalidation");
+        SetupTests.Run();
         return 0;
     }
 }
