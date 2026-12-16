@@ -22,10 +22,15 @@ Never let the stream stop. EchoAwake runs in the background and plays a continuo
 Echo, so Windows keeps the Bluetooth stream open. With the stream already open, real sounds play straight
 through and the Echo has nothing to announce.
 
-The signal is a single sample at the smallest possible level (±1 step out of 32,768 in 16-bit audio) every
-1/50 of a second. Every other sample is zero. That is a peak of −90 dBFS and an average (RMS) level of about
-−120 dBFS, far below what humans, dogs, cats or any other animal can hear, even with the Echo at full volume.
-At normal volumes, Bluetooth compression most likely rounds it down to pure silence.
+The signal is a tiny pulse in each channel every 1/50 of a second, alternating in sign. Its amplitude is
+equivalent to one step in 16-bit audio (a peak of about -90 dBFS and RMS around -120 dBFS); all remaining
+samples are zero. EchoAwake uses the output's native Windows mix format, including floating-point audio.
+At normal volumes, Bluetooth compression most likely rounds the signal down to pure silence.
+
+Audio is sent through event-driven, shared-mode WASAPI. EchoAwake requests the endpoint's smallest default
+buffer and writes only the frames Windows reports as available, rather than queuing seconds of keepalive
+audio. Other applications share the output normally. This limits EchoAwake's own queued audio; it does not
+measure or guarantee the Echo's end-to-end Bluetooth latency.
 
 The idea comes from [Sound Keeper](https://github.com/vrubleg/soundkeeper), which keeps any audio device
 awake. EchoAwake is a separate, minimal reimplementation for this one problem: a single C# file you can read
@@ -62,14 +67,18 @@ Use a single word without spaces.
 ## Troubleshooting
 
 - **The installer says no device matches.** Your Echo is not connected, or Windows names it differently
-  (for example, another language puts a long prefix before it and the name gets cut at 31 characters).
+  (for example, Windows uses a different language).
   Run `install.cmd --device <part of the name>` using a word from the `--list` output.
 - **Still hearing "Playing from".** Open `%LOCALAPPDATA%\Programs\EchoAwake\EchoAwake.log`. It should show
-  `playing on device N` and no repeated `closed` lines. Make sure the Echo is the output that `--list` marks.
+  `WASAPI started` and no repeated `audio recovery` lines. Make sure the Echo is the output that `--list` marks.
 - **The Echo disconnects and reconnects.** EchoAwake reopens the stream by itself, checking every 10 seconds.
   The Echo still says "Now connected to…" when Bluetooth reconnects, which EchoAwake can't prevent.
   After a power cut the Echo may come back paired but without audio. In that case, open Settings →
   Bluetooth & devices, choose the Echo and press Connect. EchoAwake picks it up within about 10 seconds.
+
+- **Audio becomes delayed.** The log includes the local buffer duration and any recovery errors. The local
+  buffer duration is not a measurement of Bluetooth latency. After upgrading, EchoAwake uses the native
+  WASAPI output path instead of the previous fixed-rate, two-second waveOut queue.
 
 ## Things to know
 
@@ -83,3 +92,9 @@ Use a single word without spaces.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Development
+
+Run `powershell -NoProfile -File tests/run.ps1` to build and run the signal tests with Windows' built-in
+compiler. They cover PCM and floating-point mix formats, packet continuity, signal levels, and long-running
+frame counters, plus native buffer writes and device-invalidation errors. Hardware playback and long-session Bluetooth latency require testing with an actual Echo.

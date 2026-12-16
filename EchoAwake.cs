@@ -1,83 +1,256 @@
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-// Keeps a Bluetooth speaker's audio stream open with an inaudible signal, so the speaker never
-// sees a new stream start and never announces it (Amazon Echo: "Playing from <computer>").
-// Built with the C# 5 compiler that ships with Windows: keep the syntax C# 5.
+// Built with the C# 5 compiler included in Windows; no external runtime or audio libraries.
 static class EchoAwake
 {
-    const int Rate = 48000, Channels = 2, BufFrames = Rate; // 1 s buffers
-    const uint CALLBACK_EVENT = 0x50000, WHDR_DONE = 1;
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct WAVEOUTCAPS { public ushort wMid, wPid; public uint vDriverVersion;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szPname;
-        public uint dwFormats; public ushort wChannels, wReserved1; public uint dwSupport; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct WAVEFORMATEX { public ushort wFormatTag, nChannels; public uint nSamplesPerSec, nAvgBytesPerSec;
-        public ushort nBlockAlign, wBitsPerSample, cbSize; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct WAVEHDR { public IntPtr lpData; public uint dwBufferLength, dwBytesRecorded; public IntPtr dwUser;
-        public uint dwFlags, dwLoops; public IntPtr lpNext, reserved; }
-
-    [DllImport("winmm.dll")] static extern uint waveOutGetNumDevs();
-    [DllImport("winmm.dll", CharSet = CharSet.Unicode)] static extern int waveOutGetDevCapsW(UIntPtr id, ref WAVEOUTCAPS c, int size);
-    [DllImport("winmm.dll")] static extern int waveOutOpen(out IntPtr h, UIntPtr id, ref WAVEFORMATEX f, IntPtr cb, IntPtr inst, uint flags);
-    [DllImport("winmm.dll")] static extern int waveOutPrepareHeader(IntPtr h, IntPtr hdr, int size);
-    [DllImport("winmm.dll")] static extern int waveOutUnprepareHeader(IntPtr h, IntPtr hdr, int size);
-    [DllImport("winmm.dll")] static extern int waveOutWrite(IntPtr h, IntPtr hdr, int size);
-    [DllImport("winmm.dll")] static extern int waveOutReset(IntPtr h);
-    [DllImport("winmm.dll")] static extern int waveOutClose(IntPtr h);
-
-    static readonly int HdrSize = Marshal.SizeOf(typeof(WAVEHDR));
-    static readonly int FlagsOffset = (int)Marshal.OffsetOf(typeof(WAVEHDR), "dwFlags");
+    const uint EventCallback = 0x40000, NoPersist = 0x80000;
     static string logPath;
 
-    static void Log(string m)
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    class DeviceEnumerator { }
+
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDeviceEnumerator
     {
-        if (logPath != null) File.AppendAllText(logPath, DateTime.Now.ToString("s") + " " + m + Environment.NewLine);
+        [PreserveSig] int EnumAudioEndpoints(int flow, uint mask, out IDeviceCollection devices);
     }
 
-    static string[] DeviceNames()
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDeviceCollection
     {
-        var names = new string[waveOutGetNumDevs()];
-        for (uint i = 0; i < names.Length; i++)
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int Item(uint index, out IDevice device);
+    }
+
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, uint context, IntPtr parameters,
+            [MarshalAs(UnmanagedType.IUnknown)] out object instance);
+        [PreserveSig] int OpenPropertyStore(uint access, out IPropertyStore store);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PropertyKey { public Guid format; public uint id; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PropertyValue
+    {
+        public ushort type, reserved1, reserved2, reserved3;
+        public IntPtr pointer, unused;
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out PropertyKey key);
+        [PreserveSig] int GetValue(ref PropertyKey key, out PropertyValue value);
+    }
+
+    [ComImport, Guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioClient
+    {
+        [PreserveSig] int Initialize(int mode, uint flags, long duration, long periodicity, IntPtr format, IntPtr session);
+        [PreserveSig] int GetBufferSize(out uint frames);
+        [PreserveSig] int GetStreamLatency(out long latency);
+        [PreserveSig] int GetCurrentPadding(out uint frames);
+        [PreserveSig] int IsFormatSupported(int mode, IntPtr format, out IntPtr closest);
+        [PreserveSig] int GetMixFormat(out IntPtr format);
+        [PreserveSig] int GetDevicePeriod(out long defaultPeriod, out long minimumPeriod);
+        [PreserveSig] int Start();
+        [PreserveSig] int Stop();
+        [PreserveSig] int Reset();
+        [PreserveSig] int SetEventHandle(IntPtr handle);
+        [PreserveSig] int GetService(ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object service);
+    }
+
+    [ComImport, Guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IRenderClient
+    {
+        [PreserveSig] int GetBuffer(uint frames, out IntPtr data);
+        [PreserveSig] int ReleaseBuffer(uint frames, uint flags);
+    }
+
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropertyValue value);
+
+    static void Check(int result) { Marshal.ThrowExceptionForHR(result); }
+    static void Release(object value) { if (value != null) Marshal.ReleaseComObject(value); }
+
+    static void Log(string message)
+    {
+        if (logPath == null) return;
+        try { File.AppendAllText(logPath, DateTime.Now.ToString("s") + " " + message + Environment.NewLine); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    static string FriendlyName(IDevice device)
+    {
+        IPropertyStore store = null;
+        var value = new PropertyValue();
+        try
         {
-            var c = new WAVEOUTCAPS();
-            names[i] = waveOutGetDevCapsW((UIntPtr)i, ref c, Marshal.SizeOf(c)) == 0 ? c.szPname : "";
+            Check(device.OpenPropertyStore(0, out store));
+            var key = new PropertyKey { format = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), id = 14 };
+            Check(store.GetValue(ref key, out value));
+            return value.type == 31 ? Marshal.PtrToStringUni(value.pointer) ?? "" : "";
         }
-        return names;
+        finally { PropVariantClear(ref value); Release(store); }
     }
 
-    // Names are cut to 31 characters, so "Hands-Free" may arrive as "Hands-Fre": match "Hands".
-    // The Hands-Free endpoint would switch the speaker into low-quality call mode.
-    static int FindDevice(string[] names, string match)
+    static IDevice SelectDevice(string match, bool list, out string selectedName)
     {
-        for (int i = 0; i < names.Length; i++)
-            if (names[i].IndexOf(match, StringComparison.OrdinalIgnoreCase) >= 0 &&
-                names[i].IndexOf("Hands", StringComparison.OrdinalIgnoreCase) < 0) return i;
-        return -1;
+        IDeviceEnumerator enumerator = null;
+        IDeviceCollection devices = null;
+        IDevice selected = null;
+        selectedName = null;
+        try
+        {
+            enumerator = (IDeviceEnumerator)new DeviceEnumerator();
+            Check(enumerator.EnumAudioEndpoints(0, 1, out devices));
+            uint count;
+            Check(devices.GetCount(out count));
+            for (uint i = 0; i < count; i++)
+            {
+                IDevice device = null;
+                try
+                {
+                    Check(devices.Item(i, out device));
+                    string name = FriendlyName(device);
+                    bool pick = selected == null && name.IndexOf(match, StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        name.IndexOf("Hands", StringComparison.OrdinalIgnoreCase) < 0;
+                    if (list) Console.WriteLine((pick ? "* " : "  ") + i + "  " + name);
+                    if (pick)
+                    {
+                        selected = device; selectedName = name; device = null;
+                        if (!list) return selected;
+                    }
+                }
+                catch (Exception error)
+                {
+                    if (!(error is ExternalException || error is UnauthorizedAccessException || error is ArgumentException)) throw;
+                    Log("skipping unavailable output: " + error.Message);
+                }
+                finally { Release(device); }
+            }
+            return selected;
+        }
+        catch { Release(selected); throw; }
+        finally { Release(devices); Release(enumerator); }
     }
 
-    // Sound Keeper's "Fluctuate" idea: one sample of +/-1 LSB every 1/50 s, sign alternating, the rest
-    // zero. Peak -90 dBFS, RMS about -120 dBFS: below human and animal hearing even at full volume.
-    static short[] BuildSignal()
+    internal sealed class SignalFormat
     {
-        var s = new short[BufFrames * Channels];
-        int period = Rate / 50;
-        for (int f = 0, n = 0; f < BufFrames; f += period, n++)
-            for (int ch = 0; ch < Channels; ch++) s[f * Channels + ch] = (short)(n % 2 == 0 ? 1 : -1);
-        int peak = 0, nonzero = 0;
-        foreach (short v in s) { peak = Math.Max(peak, Math.Abs((int)v)); if (v != 0) nonzero++; }
-        if (peak != 1 || nonzero != 50 * Channels) throw new InvalidOperationException("signal self-check failed");
-        return s;
+        internal int Rate, Channels, Bits, BlockAlign;
+        internal bool Float;
+
+        internal static SignalFormat Read(IntPtr format)
+        {
+            int tag = (ushort)Marshal.ReadInt16(format, 0);
+            var result = new SignalFormat {
+                Channels = (ushort)Marshal.ReadInt16(format, 2), Rate = Marshal.ReadInt32(format, 4),
+                BlockAlign = (ushort)Marshal.ReadInt16(format, 12), Bits = (ushort)Marshal.ReadInt16(format, 14)
+            };
+            if (tag == 0xfffe && (ushort)Marshal.ReadInt16(format, 16) >= 22)
+            {
+                Guid subtype = (Guid)Marshal.PtrToStructure(IntPtr.Add(format, 24), typeof(Guid));
+                if (subtype == new Guid("00000001-0000-0010-8000-00AA00389B71")) tag = 1;
+                else if (subtype == new Guid("00000003-0000-0010-8000-00AA00389B71")) tag = 3;
+                int validBits = (ushort)Marshal.ReadInt16(format, 18);
+                if (tag == 1 && (validBits < 16 || validBits > result.Bits))
+                    throw new NotSupportedException("PCM precision cannot preserve the keepalive signal level");
+            }
+            result.Float = tag == 3;
+            if (result.Rate < 50 || result.Channels < 1 || result.BlockAlign != result.Channels * (result.Bits / 8) ||
+                !(tag == 1 && (result.Bits == 16 || result.Bits == 24 || result.Bits == 32) ||
+                  tag == 3 && (result.Bits == 32 || result.Bits == 64)))
+                throw new NotSupportedException("Unsupported endpoint mix format");
+            return result;
+        }
+
+        internal void Fill(byte[] data, int frames, long firstFrame)
+        {
+            Array.Clear(data, 0, checked(frames * BlockAlign));
+            int period = Rate / 50, sampleBytes = Bits / 8;
+            long firstPulse = (period - firstFrame % period) % period;
+            for (long f = firstPulse; f < frames; f += period)
+            {
+                int sign = ((firstFrame + f) / period) % 2 == 0 ? 1 : -1;
+                byte[] sample = null;
+                if (Float) sample = Bits == 32 ? BitConverter.GetBytes(sign / 32768.0f) : BitConverter.GetBytes(sign / 32768.0);
+                int integer = sign * (1 << (Bits - 16));
+                for (int channel = 0; channel < Channels; channel++)
+                    for (int b = 0; b < sampleBytes; b++)
+                        data[(int)f * BlockAlign + channel * sampleBytes + b] = Float ? sample[b] : (byte)(integer >> (8 * b));
+            }
+        }
     }
 
+    static void Play(IDevice device)
+    {
+        IAudioClient client = null;
+        IRenderClient render = null;
+        IntPtr mixFormat = IntPtr.Zero;
+        using (var ready = new AutoResetEvent(false))
+        {
+            try
+            {
+                object service;
+                Guid iid = typeof(IAudioClient).GUID;
+                Check(device.Activate(ref iid, 23, IntPtr.Zero, out service));
+                client = (IAudioClient)service;
+                Check(client.GetMixFormat(out mixFormat));
+                SignalFormat format = SignalFormat.Read(mixFormat);
+                // Zero requests the smallest shared buffer supported by the endpoint's default period.
+                Check(client.Initialize(0, EventCallback | NoPersist, 0, 0, mixFormat, IntPtr.Zero));
+                Check(client.SetEventHandle(ready.SafeWaitHandle.DangerousGetHandle()));
+                uint capacity;
+                Check(client.GetBufferSize(out capacity));
+                iid = typeof(IRenderClient).GUID;
+                Check(client.GetService(ref iid, out service));
+                render = (IRenderClient)service;
+                byte[] signal = new byte[checked((int)capacity * format.BlockAlign)];
+                long frame = 0;
+                Write(render, format, signal, capacity, ref frame);
+                Check(client.Start());
+                Log("WASAPI started: " + format.Rate + " Hz, " + format.Channels + " channels, " +
+                    format.Bits + "-bit " + (format.Float ? "float" : "PCM") + ", buffer " +
+                    (1000.0 * capacity / format.Rate).ToString("F1", System.Globalization.CultureInfo.InvariantCulture) + " ms");
+                while (true)
+                {
+                    if (!ready.WaitOne(5000)) throw new IOException("Audio event stalled for 5 seconds");
+                    uint padding;
+                    Check(client.GetCurrentPadding(out padding));
+                    if (padding > capacity) throw new IOException("Invalid audio buffer padding");
+                    uint available = capacity - padding;
+                    if (available != 0) Write(render, format, signal, available, ref frame);
+                }
+            }
+            finally
+            {
+                if (client != null) { client.Stop(); client.Reset(); }
+                Release(render); Release(client);
+                if (mixFormat != IntPtr.Zero) Marshal.FreeCoTaskMem(mixFormat);
+            }
+        }
+    }
+
+    internal static void Write(IRenderClient render, SignalFormat format, byte[] signal, uint frames, ref long frame)
+    {
+        format.Fill(signal, (int)frames, frame);
+        IntPtr destination;
+        Check(render.GetBuffer(frames, out destination));
+        try { Marshal.Copy(signal, 0, destination, checked((int)frames * format.BlockAlign)); }
+        catch { render.ReleaseBuffer(frames, 2); throw; }
+        Check(render.ReleaseBuffer(frames, 0));
+        frame += frames;
+    }
+
+    [MTAThread]
     static int Main(string[] args)
     {
         string match = "(Echo";
@@ -91,78 +264,33 @@ static class EchoAwake
         }
         if (list)
         {
-            var names = DeviceNames();
-            int pick = FindDevice(names, match);
-            for (int i = 0; i < names.Length; i++) Console.WriteLine((i == pick ? "* " : "  ") + i + "  " + names[i]);
-            if (pick < 0) Console.WriteLine("No output device matches \"" + match + "\". Use --device <part of the name>.");
-            return pick < 0 ? 1 : 0;
+            string name;
+            IDevice device = SelectDevice(match, true, out name);
+            bool found = device != null;
+            Release(device);
+            if (!found) Console.WriteLine("No output device matches \"" + match + "\". Use --device <part of the name>.");
+            return found ? 0 : 1;
         }
         bool created;
         using (new Mutex(true, @"Local\EchoAwake", out created))
         {
             if (!created) return 0;
-            Run(match, BuildSignal());
-        }
-        return 0;
-    }
-
-    static void Run(string match, short[] signal)
-    {
-        int bytes = signal.Length * 2;
-        var data = new IntPtr[2]; var hdrs = new IntPtr[2];
-        for (int b = 0; b < 2; b++)
-        {
-            data[b] = Marshal.AllocHGlobal(bytes);
-            Marshal.Copy(signal, 0, data[b], signal.Length);
-            hdrs[b] = Marshal.AllocHGlobal(HdrSize);
-        }
-        var fmt = new WAVEFORMATEX { wFormatTag = 1, nChannels = Channels, nSamplesPerSec = Rate,
-            nAvgBytesPerSec = Rate * Channels * 2, nBlockAlign = Channels * 2, wBitsPerSample = 16 };
-        var ev = new AutoResetEvent(false);
-        IntPtr h = IntPtr.Zero; int dev = -1; long done = 0;
-        var sinceOpen = new Stopwatch(); var sinceDone = new Stopwatch();
-
-        Action close = () =>
-        {
-            if (h == IntPtr.Zero) return;
-            waveOutReset(h);
-            foreach (var hd in hdrs) waveOutUnprepareHeader(h, hd, HdrSize);
-            waveOutClose(h); h = IntPtr.Zero;
-            Log("closed device " + dev);
-        };
-
-        while (true)
-        {
-            if (h == IntPtr.Zero)
+            while (true)
             {
-                dev = FindDevice(DeviceNames(), match);
-                if (dev < 0 || waveOutOpen(out h, (UIntPtr)(uint)dev, ref fmt, ev.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, CALLBACK_EVENT) != 0)
+                IDevice device = null;
+                try
                 {
-                    h = IntPtr.Zero; Thread.Sleep(10000); continue;
+                    string name;
+                    device = SelectDevice(match, false, out name);
+                    if (device != null) { Log("playing on " + name); Play(device); }
                 }
-                bool ok = true;
-                for (int b = 0; b < 2; b++)
-                    Marshal.StructureToPtr(new WAVEHDR { lpData = data[b], dwBufferLength = (uint)bytes }, hdrs[b], false);
-                for (int b = 0; b < 2 && ok; b++)
-                    ok = waveOutPrepareHeader(h, hdrs[b], HdrSize) == 0 && waveOutWrite(h, hdrs[b], HdrSize) == 0;
-                done = 0; sinceOpen.Restart(); sinceDone.Restart();
-                Log((ok ? "playing on device " : "failed to start device ") + dev);
-                if (!ok) { close(); Thread.Sleep(10000); continue; }
-            }
-
-            ev.WaitOne(1000);
-            foreach (var hd in hdrs)
-            {
-                if ((Marshal.ReadInt32(hd, FlagsOffset) & WHDR_DONE) == 0) continue;
-                done++; sinceDone.Restart();
-                if (waveOutWrite(h, hd, HdrSize) != 0) { close(); break; }
-            }
-            if (h == IntPtr.Zero) continue;
-
-            // A dead device either stops returning buffers or returns them faster than real time.
-            if (sinceDone.Elapsed.TotalSeconds > 5 || done > sinceOpen.Elapsed.TotalSeconds + 4)
-            {
-                close(); Thread.Sleep(2000);
+                catch (Exception error)
+                {
+                    if (!(error is ExternalException || error is IOException || error is NotSupportedException)) throw;
+                    Log("audio recovery: " + error.Message + " (0x" + error.HResult.ToString("X8") + ")");
+                }
+                finally { Release(device); }
+                Thread.Sleep(10000);
             }
         }
     }
