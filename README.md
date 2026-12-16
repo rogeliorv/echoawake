@@ -1,22 +1,26 @@
-# EchoAwake
+# EchoAwake: stop Echo Dot "Playing from" announcements on Windows
 
-Stops an Amazon Echo used as a Windows Bluetooth speaker from saying **"Playing from &lt;your PC&gt;"**
-every time the computer makes a sound after a quiet spell.
+Stop Alexa saying **"Playing from my computer"** or **"Now playing from Desktop"** whenever audio resumes
+after silence. EchoAwake is a free, open-source utility for using an Amazon Echo Dot as a Bluetooth speaker
+on Windows 10 or Windows 11.
+
+It keeps the Bluetooth audio stream awake with an inaudible signal, preventing repeated playback-start
+announcements when you play a video, music, or a notification sound after inactivity.
 
 ![Without EchoAwake, Windows closes the Bluetooth stream after silence and the Echo announces "Playing from PC" before the next sound. With EchoAwake, an inaudible signal keeps the stream open and sounds play directly.](docs/how-it-works.png)
 
-## The problem
+## Why does my Echo Dot keep saying "Playing from"?
 
 You pair an Echo (Dot, Pop, Studio, Show…) with a Windows PC and use it as the PC's speaker. Then:
 
-- After a few seconds of silence, Windows stops sending audio over Bluetooth to save power.
+- After a period of silence, Windows can stop the audio stream even while Bluetooth stays connected.
 - The next sound, even a tiny notification at 3 a.m., makes Windows start the stream again.
 - The Echo treats every new stream as new playback and announces "Playing from &lt;your PC&gt;" before the sound.
 
 There is no setting to turn this off. The Alexa app has none, and neither Do Not Disturb nor Brief Mode
 stops it, because the Echo itself makes the announcement.
 
-## The solution
+## Keep the Echo Bluetooth audio stream awake
 
 Never let the stream stop. EchoAwake runs in the background and plays a continuous, inaudible signal to the
 Echo, so Windows keeps the Bluetooth stream open. With the stream already open, real sounds play straight
@@ -79,6 +83,26 @@ Use a single word without spaces.
 - **Audio becomes delayed.** The log includes the local buffer duration and any recovery errors. The local
   buffer duration is not a measurement of Bluetooth latency. After upgrading, EchoAwake uses the native
   WASAPI output path instead of the previous fixed-rate, two-second waveOut queue.
+
+## Frequently asked questions
+
+### Can I disable Alexa's "Now playing from Desktop" notification?
+
+EchoAwake prevents the repeated "Playing from" announcement by keeping the Windows audio stream active.
+It is a workaround for playback resuming after idle; it does not change Alexa's notification settings.
+The Echo can still announce "Now connected to" when the actual Bluetooth connection is established.
+
+### Does this fix an Echo Dot that disconnects after inactivity?
+
+If audio stops streaming after silence but the Echo remains connected in Windows Bluetooth settings,
+EchoAwake is intended to keep that stream alive. It does not repair pairing failures, wireless interference,
+or a Bluetooth connection that drops entirely. After Bluetooth reconnects, it reopens the audio stream.
+
+### Where have other Echo users reported this problem?
+
+- [Echo announces "Playing from" whenever audio resumes](https://www.reddit.com/r/amazonecho/comments/g1413l/anyone_know_how_to_get_echo_to_stop_announcing/) — Windows laptop audio after idle.
+- [Disable "Now playing from Desktop" and Bluetooth notifications](https://www.amazonforum.com/s/question/0D56Q000086Kua6SAC/how-can-i-disable-alexa-system-notifications-ie-now-playing-from-desktop-bluetooth-connected) — videos, music and system sounds after desktop inactivity.
+- [Can't turn off "Playing from" notification](https://in.amazonforum.com/s/question/0D5at000012Yd0UCAS/cant-turn-off-playing-from-notification) — Echo Dot playback-start announcements after Bluetooth inactivity.
 
 ## Things to know
 
