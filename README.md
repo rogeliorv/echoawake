@@ -91,6 +91,7 @@ and logs into `%LOCALAPPDATA%\Programs\EchoAwake-Archive`. Files are archived ra
 |---|---|
 | `--device <text>` | Use the output whose name contains this text. Default `(Echo`, which matches the standard Echo names such as `Speakers (Echo Dot-XYZ)`. |
 | `--list` | Print the audio outputs and mark the one that would be used. Run as `EchoAwake.exe --list \| more`. |
+| `--resync-now` | Request a reconnect of the saved Bluetooth audio output. |
 | `--log` | Write connects and disconnects to `EchoAwake.log` next to the exe. The installer turns this on. |
 
 Choosing a listed output binds EchoAwake to that Windows audio endpoint; it waits for that output instead
@@ -99,6 +100,20 @@ their matching behavior. After removing and re-pairing an Echo, reselect it in S
 
 Setup keeps the readable name in `device.txt` next to the installed app. You can also preselect it when
 building from source: `install.cmd --device "Kitchen"`. Names containing spaces are supported.
+
+## Periodic audio resync
+
+If sound gradually falls seconds behind video and reconnecting restores sync, Setup offers
+**Reconnect Bluetooth audio every** (1–1440 minutes) and **Resync now**. Automatic reconnect is off by
+default. Both controls briefly interrupt the selected Bluetooth audio output; Alexa may announce the
+connection again. Other Bluetooth devices remain connected. The driver must support targeted audio
+reconnect; unsupported outputs are rejected.
+
+This is a workaround, not a confirmed diagnosis or guarantee of long-session sync. Windows' buffer size
+does not measure the Echo's playback delay. The timer restarts when a stream opens. A failed reset disables
+automatic resets for that output during the current worker session and records the reason in the log.
+Setup stores the interval in `resync-minutes.txt` next to the app (`0` disables it); use Setup to apply changes.
+Explicit `--device` overrides do not inherit the saved timer.
 
 ## Troubleshooting
 

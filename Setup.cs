@@ -109,16 +109,22 @@ sealed class Installation
 
     static string UniqueName() { return DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"); }
 
-    internal void Install(byte[] application, byte[] maintenance, string device, bool startup, string endpointId = null)
+    internal void Install(byte[] application, byte[] maintenance, string device, bool startup, string endpointId = null, int? resyncMinutes = null)
     {
         if (String.IsNullOrWhiteSpace(device) || device.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0)
             throw new ArgumentException("Choose an audio output, or enter part of its name.");
         if (endpointId != null && (String.IsNullOrWhiteSpace(endpointId) || endpointId.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0))
             throw new ArgumentException("The selected audio output is invalid. Click Refresh and select it again.");
         Registration previous = host.Capture();
+        if (resyncMinutes.HasValue && (resyncMinutes.Value < 0 || resyncMinutes.Value > 1440)) throw new ArgumentOutOfRangeException("resyncMinutes");
+        if (resyncMinutes.GetValueOrDefault() > 0)
+        {
+            var outputs = EchoAwake.Outputs(); int index = EchoAwake.SelectOutput(outputs, new EchoAwake.AudioOutput { Name = device, Id = endpointId });
+            if (index >= 0 && !BluetoothResync.Supported(outputs[index].Id)) throw new NotSupportedException("The selected output does not support a targeted Bluetooth reconnect.");
+        }
         string transaction = Path.Combine(Root, "archive", UniqueName());
         Directory.CreateDirectory(transaction);
-        string[] names = { "EchoAwake.exe", "EchoAwake-Setup.exe", "device.txt", "endpoint.txt" };
+        string[] names = { "EchoAwake.exe", "EchoAwake-Setup.exe", "device.txt", "endpoint.txt", "resync-minutes.txt" };
         var existed = new HashSet<string>();
         foreach (string name in names)
         {
@@ -131,6 +137,7 @@ sealed class Installation
         WriteStaged(Path.Combine(transaction, "new-setup"), maintenance);
         WriteStaged(Path.Combine(transaction, "new-device"), new UTF8Encoding(false).GetBytes(device.Trim()));
         if (endpointId != null) WriteStaged(Path.Combine(transaction, "new-endpoint"), new UTF8Encoding(false).GetBytes(endpointId + "\n" + device.Trim()));
+        if (resyncMinutes.HasValue) WriteStaged(Path.Combine(transaction, "new-resync"), Encoding.ASCII.GetBytes(resyncMinutes.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         bool stopped = false;
         try
         {
@@ -142,6 +149,7 @@ sealed class Installation
             string endpointPath = Path.Combine(Root, "endpoint.txt");
             if (endpointId != null) Promote(Path.Combine(transaction, "new-endpoint"), endpointPath);
             else if (File.Exists(endpointPath)) File.Move(endpointPath, Path.Combine(transaction, "unused-endpoint"));
+            if (resyncMinutes.HasValue) Promote(Path.Combine(transaction, "new-resync"), Path.Combine(Root, "resync-minutes.txt"));
             host.Register(Root, startup);
             host.Start(executable, "--log");
         }
@@ -350,6 +358,10 @@ sealed class WindowsInstallationHost : IInstallationHost
 
     public bool Stop(string executable, Action onStopped = null)
     {
+        using (ResyncControl.AudioLease(executable)) return StopCore(executable, onStopped);
+    }
+    bool StopCore(string executable, Action onStopped)
+    {
         bool stopped = false;
         foreach (Process process in Process.GetProcessesByName("EchoAwake"))
             using (process)
@@ -389,6 +401,9 @@ class SetupWindow : Form
     readonly CheckBox startup = new CheckBox();
     readonly Label status = new Label();
     readonly Button install = new Button(), uninstall = new Button();
+    readonly CheckBox automaticResync = new CheckBox();
+    readonly NumericUpDown resyncInterval = new NumericUpDown();
+    readonly Button resyncNow = new Button();
     bool bindEndpoint, chooseDefault;
 
     internal EchoAwake.AudioOutput ChosenOutput
@@ -400,7 +415,7 @@ class SetupWindow : Form
     {
         this.installation = installation; this.host = host;
         Text = "EchoAwake Setup"; Font = new Font("Segoe UI", 10);
-        ClientSize = new Size(560, 440); FormBorderStyle = FormBorderStyle.FixedDialog;
+        ClientSize = new Size(560, 525); FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false; StartPosition = FormStartPosition.CenterScreen; AutoScaleMode = AutoScaleMode.Dpi;
         var title = new Label { Text = "Keep your Echo ready to play", Font = new Font(Font.FontFamily, 17, FontStyle.Bold),
             Location = new Point(24, 23), Size = new Size(512, 38) };
@@ -417,14 +432,29 @@ class SetupWindow : Form
         startup.Text = "Start EchoAwake when I sign in"; startup.Location = new Point(26, 211); startup.Size = new Size(508, 28);
         startup.Checked = !File.Exists(Path.Combine(installation.Root, "EchoAwake.exe")) || host.Capture().Startup != null;
         Controls.Add(startup);
+        automaticResync.Text = "Reconnect Bluetooth audio every"; automaticResync.Location = new Point(26, 249); automaticResync.Size = new Size(330, 28);
+        resyncInterval.Location = new Point(366, 249); resyncInterval.Size = new Size(82, 28); resyncInterval.Minimum = 1; resyncInterval.Maximum = 1440; resyncInterval.Value = 30;
+        int savedMinutes = 0;
+        if (!forUninstall)
+            try { savedMinutes = ResyncControl.ReadMinutes(installation.Root); }
+            catch (Exception error) { if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException)) throw; }
+        automaticResync.Checked = savedMinutes > 0; if (savedMinutes > 0) resyncInterval.Value = savedMinutes;
+        resyncInterval.Enabled = automaticResync.Checked;
+        automaticResync.CheckedChanged += (sender, args) => resyncInterval.Enabled = automaticResync.Checked;
+        Controls.Add(automaticResync); Controls.Add(resyncInterval);
+        Controls.Add(new Label { Text = "minutes", Location = new Point(460, 254), AutoSize = true });
+        Controls.Add(new Label { Text = "Optional resync briefly interrupts the selected Bluetooth audio output.\r\nAlexa may announce the reconnect. Other Bluetooth devices stay connected.", Location = new Point(26, 286), Size = new Size(508, 45) });
         Controls.Add(new Label { Text = "EchoAwake runs quietly in the background. Keeping audio active can\r\nprevent automatic sleep; you can still put the PC to sleep yourself.",
-            Location = new Point(26, 251), Size = new Size(508, 50) });
-        status.Location = new Point(26, 310); status.Size = new Size(508, 43); Controls.Add(status);
+            Location = new Point(26, 341), Size = new Size(508, 45) });
+        status.Location = new Point(26, 397); status.Size = new Size(508, 43); Controls.Add(status);
         install.Text = File.Exists(Path.Combine(installation.Root, "EchoAwake.exe")) ? "Update / apply" : "Install";
-        install.Location = new Point(376, 372); install.Size = new Size(158, 38); install.Click += InstallClicked; Controls.Add(install);
-        uninstall.Text = "Uninstall..."; uninstall.Location = new Point(26, 372); uninstall.Size = new Size(118, 38);
+        install.Location = new Point(376, 462); install.Size = new Size(158, 38); install.Click += InstallClicked; Controls.Add(install);
+        uninstall.Text = "Uninstall..."; uninstall.Location = new Point(26, 462); uninstall.Size = new Size(118, 38);
         uninstall.Enabled = Directory.Exists(installation.Root); uninstall.Click += (sender, args) => UninstallClicked(); Controls.Add(uninstall);
-        var license = new LinkLabel { Text = "MIT license", Location = new Point(168, 383), AutoSize = true };
+        resyncNow.Text = "Resync now"; resyncNow.Location = new Point(156, 462); resyncNow.Size = new Size(118, 38);
+        resyncNow.Enabled = File.Exists(Path.Combine(installation.Root, "EchoAwake.exe"));
+        resyncNow.Click += (sender, args) => RequestResync(); Controls.Add(resyncNow);
+        var license = new LinkLabel { Text = "MIT license", Location = new Point(290, 473), AutoSize = true };
         license.LinkClicked += (sender, args) => MessageBox.Show(this, EchoAwakeSetup.ResourceText("License"), "EchoAwake license");
         Controls.Add(license); AcceptButton = install;
         chooseDefault = initialDevice == null && !File.Exists(Path.Combine(installation.Root, "EchoAwake.exe")) &&
@@ -479,15 +509,28 @@ class SetupWindow : Form
         {
             var selected = ChosenOutput;
             installation.Install(EchoAwakeSetup.ResourceBytes("Application"), File.ReadAllBytes(Application.ExecutablePath),
-                selected.Name, startup.Checked, selected.Id);
+                selected.Name, startup.Checked, selected.Id, automaticResync.Checked ? (int)resyncInterval.Value : 0);
             chooseDefault = false;
             status.Text = "Installed and running. Open EchoAwake from Start to manage it.";
-            install.Text = "Update / apply"; uninstall.Enabled = true;
+            install.Text = "Update / apply"; uninstall.Enabled = true; resyncNow.Enabled = true;
             MessageBox.Show(this, "EchoAwake is installed and running.\r\n\r\nYou can close this window. Open EchoAwake from Start to change settings or uninstall.",
                 "EchoAwake", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception error) { status.Text = "Installation was not completed."; MessageBox.Show(this, error.Message + "\r\n\r\n" + (error.InnerException == null ? "" : error.InnerException.Message), "EchoAwake setup", MessageBoxButtons.OK, MessageBoxIcon.Error); }
         finally { install.Enabled = true; UseWaitCursor = false; uninstall.Enabled = Directory.Exists(installation.Root); }
+    }
+
+    void RequestResync()
+    {
+        try
+        {
+            using (Process process = Process.Start(new ProcessStartInfo(Path.Combine(installation.Root, "EchoAwake.exe"), "--resync-now --log") {
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = UserStorage.MaintenanceDirectory()
+            }))
+                if (process.WaitForExit(750) && process.ExitCode != 0) throw new IOException("Resync was not requested. Make sure the saved Echo output is connected and check EchoAwake.log.");
+            status.Text = "Resync requested. Audio will briefly stop; Alexa may announce it.\r\nThe log records whether the reconnect was verified.";
+        }
+        catch (Exception error) { MessageBox.Show(this, error.Message, "EchoAwake resync", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
 
     internal void UninstallClicked()

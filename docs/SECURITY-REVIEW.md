@@ -64,3 +64,19 @@ This is a bounded source and behavior review, not a certification or proof that 
   caller's account; this program is not a sandbox against malicious code already running as that user.
 - Archives and private maintenance copies are retained. External file locks can prevent an operation;
   handled failures restore the prior installation. Power loss can require rerunning Setup to repair.
+
+## Version 1.0.2: optional targeted audio reconnect
+
+Reviewed the timer, endpoint-bound request file and native control path. Automatic reconnect defaults off.
+The selected endpoint's topology identifies its audio adapter. Documented KSPROPSETID_BtAudio one-shot
+properties disconnect and reconnect that audio device, with support checks and observed state transitions.
+Reconnect is attempted even when disconnect reports an error. Setup and reset share a per-installation
+lock so updates cannot terminate the worker mid-reset. A reset failure stops automatic retries for that
+output during the worker session. No radio reset, service change, driver installation or admin requirement
+was added. Reconnect interrupts audio and may trigger an Alexa announcement.
+
+There are no new network requests, telemetry, credential reads or external packages. Settings participate
+in installation rollback. Processed manual requests and replaced installation files are archived.
+Validation passed 110 installer/control checks, including scheduling, endpoint binding, settings rollback
+and reconnect after errors, plus 90 audio formats. A physical Echo disconnected and reconnected using this
+API. Local endpoint state and buffer size do not measure acoustic latency or establish its cause.

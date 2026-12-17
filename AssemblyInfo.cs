@@ -12,6 +12,6 @@ using System.Runtime.InteropServices;
 
 static class ReleaseInfo
 {
-    internal const string Version = "1.0.1";
+    internal const string Version = "1.0.2";
     internal const string Repository = "https://github.com/rogeliorv/echoawake";
 }

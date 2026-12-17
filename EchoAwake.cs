@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -35,6 +36,7 @@ static class EchoAwake
             [MarshalAs(UnmanagedType.IUnknown)] out object instance);
         [PreserveSig] int OpenPropertyStore(uint access, out IPropertyStore store);
         [PreserveSig] int GetId(out IntPtr id);
+        [PreserveSig] int GetState(out uint state);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -191,6 +193,20 @@ static class EchoAwake
         return explicitName == null ? ReadSelection(directory) : new AudioOutput { Name = explicitName };
     }
 
+    internal static object ActivateDevice(string id, Guid iid)
+    {
+        IDeviceEnumerator enumerator = (IDeviceEnumerator)new DeviceEnumerator(); IDevice device = null;
+        try { Check(enumerator.GetDevice(id, out device)); object service; Check(device.Activate(ref iid, 23, IntPtr.Zero, out service)); return service; }
+        finally { Release(device); Release(enumerator); }
+    }
+
+    internal static uint DeviceState(string id)
+    {
+        IDeviceEnumerator enumerator = (IDeviceEnumerator)new DeviceEnumerator(); IDevice device = null;
+        try { Check(enumerator.GetDevice(id, out device)); uint state; Check(device.GetState(out state)); return state; }
+        finally { Release(device); Release(enumerator); }
+    }
+
     static IDevice SelectDevice(AudioOutput desired, bool list, out string selectedName)
     {
         AudioOutput[] outputs = Outputs();
@@ -256,7 +272,7 @@ static class EchoAwake
         }
     }
 
-    static void Play(IDevice device)
+    static bool Play(IDevice device, int resyncMinutes, string endpointId)
     {
         IAudioClient client = null;
         IRenderClient render = null;
@@ -283,11 +299,26 @@ static class EchoAwake
                 long frame = 0;
                 Write(render, format, signal, capacity, ref frame);
                 Check(client.Start());
+                var age = Stopwatch.StartNew(); long nextCheck = 0; bool requestError = false;
                 Log("WASAPI started: " + format.Rate + " Hz, " + format.Channels + " channels, " +
                     format.Bits + "-bit " + (format.Float ? "float" : "PCM") + ", buffer " +
                     (1000.0 * capacity / format.Rate).ToString("F1", System.Globalization.CultureInfo.InvariantCulture) + " ms");
                 while (true)
                 {
+                    if (age.ElapsedMilliseconds >= nextCheck)
+                    {
+                        nextCheck = age.ElapsedMilliseconds + 1000;
+                        bool manual = false;
+                        try { manual = ResyncControl.Consume(AppDomain.CurrentDomain.BaseDirectory, endpointId); requestError = false; }
+                        catch (Exception error)
+                        {
+                            if (!(error is IOException || error is UnauthorizedAccessException)) throw;
+                            if (!requestError) Log("Manual resync request could not be read: " + error.Message);
+                            requestError = true;
+                        }
+                        if (manual || ResyncControl.Due(age.ElapsedMilliseconds, resyncMinutes))
+                        { Log("Bluetooth audio resync requested: " + (manual ? "manual" : "timer")); return true; }
+                    }
                     if (!ready.WaitOne(5000)) throw new IOException("Audio event stalled for 5 seconds");
                     uint padding;
                     Check(client.GetCurrentPadding(out padding));
@@ -320,15 +351,17 @@ static class EchoAwake
     static int Main(string[] args)
     {
         string match = null;
-        bool list = false;
+        bool list = false, resyncNow = false;
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--device" && i + 1 < args.Length) match = args[++i];
             else if (args[i] == "--list") list = true;
             else if (args[i] == "--log") logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "EchoAwake.log");
-            else { Console.Error.WriteLine("usage: EchoAwake [--device <text>] [--log] [--list]"); return 2; }
+            else if (args[i] == "--resync-now") resyncNow = true;
+            else { Console.Error.WriteLine("usage: EchoAwake [--device <text>] [--log] [--list] [--resync-now]"); return 2; }
         }
         if (match != null && String.IsNullOrWhiteSpace(match)) { Console.Error.WriteLine("--device needs a nonempty output name."); return 2; }
+        if (resyncNow && (match != null || list)) { Console.Error.WriteLine("Use --resync-now on its own for the saved output."); return 2; }
         if (list)
         {
             try
@@ -350,7 +383,25 @@ static class EchoAwake
         bool created;
         using (new Mutex(true, @"Local\EchoAwake", out created))
         {
+            if (resyncNow)
+            {
+                try
+                {
+                    string executable = System.Reflection.Assembly.GetExecutingAssembly().Location;
+                    if (!created && !ResyncControl.WorkerAtPath(executable)) throw new IOException("Another copy of EchoAwake is running from a different folder.");
+                    AudioOutput[] outputs = Outputs(); int index = SelectOutput(outputs, ReadSelection(AppDomain.CurrentDomain.BaseDirectory));
+                    if (index < 0 || !BluetoothResync.Supported(outputs[index].Id)) throw new NotSupportedException("The saved Bluetooth output is unavailable or does not support reconnect.");
+                    ResyncControl.Request(AppDomain.CurrentDomain.BaseDirectory, outputs[index].Id);
+                    Console.WriteLine("Bluetooth audio resync requested.");
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is InvalidDataException || error is ExternalException || error is UnauthorizedAccessException || error is NotSupportedException)) throw;
+                    Console.Error.WriteLine(error.Message); Log("Resync request failed: " + error.Message); return 1;
+                }
+            }
             if (!created) return 0;
+            string blockedResyncId = null;
             while (true)
             {
                 IDevice device = null;
@@ -359,7 +410,47 @@ static class EchoAwake
                     string name;
                     AudioOutput desired = ResolveSelection(AppDomain.CurrentDomain.BaseDirectory, match);
                     device = SelectDevice(desired, false, out name);
-                    if (device != null) { Log("playing on " + name); Play(device); }
+                    if (device != null)
+                    {
+                        IntPtr pointer; Check(device.GetId(out pointer)); string id;
+                        try { id = Marshal.PtrToStringUni(pointer); } finally { Marshal.FreeCoTaskMem(pointer); }
+                        int minutes = 0;
+                        try { minutes = ResyncControl.ReadMinutes(AppDomain.CurrentDomain.BaseDirectory); }
+                        catch (Exception error)
+                        {
+                            if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException)) throw;
+                            Log("Automatic resync disabled: " + error.Message);
+                        }
+                        if (blockedResyncId == id || match != null) minutes = 0;
+                        if (minutes > 0)
+                            try
+                            {
+                                if (!BluetoothResync.Supported(id)) throw new NotSupportedException("This driver does not support targeted Bluetooth audio reconnects.");
+                            }
+                            catch (Exception error)
+                            {
+                                if (!(error is ExternalException || error is UnauthorizedAccessException || error is NotSupportedException)) throw;
+                                blockedResyncId = id; minutes = 0; Log("Automatic resync disabled for this output: " + error.Message);
+                            }
+                        Log("playing on " + name + "; automatic resync: " + minutes + " minutes");
+                        if (Play(device, minutes, id))
+                        {
+                            try
+                            {
+                                using (ResyncControl.AudioLease(System.Reflection.Assembly.GetExecutingAssembly().Location)) BluetoothResync.Reset(id); blockedResyncId = null;
+                                Log("Bluetooth audio resync verified: disconnected and reconnected " + name);
+                                try { ResyncControl.Consume(AppDomain.CurrentDomain.BaseDirectory, id); }
+                                catch (IOException) { }
+                                catch (UnauthorizedAccessException) { }
+                            }
+                            catch (Exception error)
+                            {
+                                if (!(error is ExternalException || error is UnauthorizedAccessException || error is NotSupportedException || error is TimeoutException || error is InvalidOperationException || error is IOException)) throw;
+                                blockedResyncId = id; Log("Bluetooth audio resync failed; automatic retries disabled for this output: " + error.Message);
+                            }
+                            Thread.Sleep(1000); continue;
+                        }
+                    }
                 }
                 catch (Exception error)
                 {

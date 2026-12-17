@@ -20,9 +20,9 @@ $setup = Join-Path $PSScriptRoot 'Setup.cs'
 $metadata = Join-Path $PSScriptRoot 'AssemblyInfo.cs'
 $manifest = Join-Path $PSScriptRoot 'app.manifest'
 $license = Join-Path $PSScriptRoot 'LICENSE'
-& $compiler /nologo /optimize /platform:anycpu /target:winexe /main:EchoAwake "/win32manifest:$manifest" "/out:$application" $source (Join-Path $PSScriptRoot 'UserStorage.cs') $metadata
+& $compiler /nologo /optimize /platform:anycpu /target:winexe /main:EchoAwake "/win32manifest:$manifest" "/out:$application" $source (Join-Path $PSScriptRoot 'BluetoothResync.cs') (Join-Path $PSScriptRoot 'ResyncControl.cs') (Join-Path $PSScriptRoot 'UserStorage.cs') $metadata
 if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
-& $compiler /nologo /optimize /platform:anycpu /target:winexe /main:EchoAwakeSetup /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/win32manifest:$manifest" "/resource:$application,Application" "/resource:$license,License" "/out:$installer" $source $setup (Join-Path $PSScriptRoot 'UserStorage.cs') $metadata
+& $compiler /nologo /optimize /platform:anycpu /target:winexe /main:EchoAwakeSetup /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/win32manifest:$manifest" "/resource:$application,Application" "/resource:$license,License" "/out:$installer" $source $setup (Join-Path $PSScriptRoot 'BluetoothResync.cs') (Join-Path $PSScriptRoot 'ResyncControl.cs') (Join-Path $PSScriptRoot 'UserStorage.cs') $metadata
 if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
 $assembly = [System.Reflection.AssemblyName]::GetAssemblyName($installer)
 if ($assembly.ProcessorArchitecture -ne 'MSIL') { throw 'Installer is not AnyCPU.' }
