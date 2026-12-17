@@ -65,7 +65,7 @@ This is a bounded source and behavior review, not a certification or proof that 
 - Archives and private maintenance copies are retained. External file locks can prevent an operation;
   handled failures restore the prior installation. Power loss can require rerunning Setup to repair.
 
-## Version 1.0.2: optional targeted audio reconnect
+## Version 1.0.2: optional targeted audio reconnect (removed in 1.0.3)
 
 Reviewed the timer, endpoint-bound request file and native control path. Automatic reconnect defaults off.
 The selected endpoint's topology identifies its audio adapter. Documented KSPROPSETID_BtAudio one-shot
@@ -80,3 +80,19 @@ in installation rollback. Processed manual requests and replaced installation fi
 Validation passed 110 installer/control checks, including scheduling, endpoint binding, settings rollback
 and reconnect after errors, plus 90 audio formats. A physical Echo disconnected and reconnected using this
 API. Local endpoint state and buffer size do not measure acoustic latency or establish its cause.
+## Version 1.0.3: keep the connection intact
+
+Removed the reconnect timer, request CLI, native Bluetooth controls and installer controls. Their source is
+archived and excluded from every build. Old settings and request files are archived transactionally during
+upgrade, and restored on failure. The worker ignores them even if copied back. The setup/reset coordination
+lock remains solely to upgrade safely from a 1.0.2 worker that might already be reconnecting.
+
+The render loop performs no filesystem operations. A bounded asynchronous log queue handles diagnostics;
+slow or locked storage cannot block rendering. Float signal samples are precomputed, removing per-pulse
+allocations. The rendering thread registers for MMCSS Audio and reverts on exit. Only two quick retries
+are allowed after an audio fault before normal backoff; no periodic stream restart was added.
+
+Render-health logs measure local padding and wake gaps, not acoustic latency. Tests cover legacy-setting
+migration and rollback, starvation counters and recovery backoff, in addition to audio formats and the
+existing installer/security cases. No end-to-end long-session latency fix has been established by these tests.
+No network calls, packages, credential reads or new persistence are added. avrt.dll loads from System32.

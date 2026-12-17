@@ -138,6 +138,17 @@ static class EchoAwakeTests
             Assert(invalidated && position == 480 && buffer.Submissions == 2, "submit invalidation must trigger recovery");
         }
         Console.WriteLine("PASS: " + checks + " checks; 90 formats, continuity, levels, 72-hour phase and device invalidation");
+        var health = new EchoAwake.RenderHealth();
+        health.Observe(0, 0, 970); health.Observe(10, 529, 970); health.Observe(35, 0, 970);
+        Assert(health.Underruns == 1 && health.MaxWakeGap == 25 && health.MaxPadding == 529, "render health tracks starvation and wake gaps");
+        bool invalidPadding = false;
+        try { health.Observe(45, 971, 970); } catch (System.IO.IOException) { invalidPadding = true; }
+        Assert(invalidPadding, "invalid queue size is rejected");
+        int retries = 0;
+        Assert(EchoAwake.RecoveryDelay(true, 1, ref retries) == 250 && EchoAwake.RecoveryDelay(true, 1, ref retries) == 250, "transient audio errors retry promptly");
+        Assert(EchoAwake.RecoveryDelay(true, 1, ref retries) == 10000, "persistent audio errors back off");
+        Assert(EchoAwake.RecoveryDelay(true, 60000, ref retries) == 250, "stable playback restores quick recovery budget");
+        Assert(EchoAwake.RecoveryDelay(false, 1, ref retries) == 10000, "absent device is polled slowly");
         SetupTests.Run(args.Length == 0 ? null : args[0]);
         return 0;
     }

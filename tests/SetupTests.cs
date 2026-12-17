@@ -200,7 +200,7 @@ class HandoffProbe {
             options.ReferencedAssemblies.Add("System.dll"); options.ReferencedAssemblies.Add("System.Core.dll");
             options.ReferencedAssemblies.Add("System.Windows.Forms.dll"); options.ReferencedAssemblies.Add("System.Drawing.dll");
             var files = new List<string> { probeSource };
-            foreach (string name in new[] { "EchoAwake.cs", "Setup.cs", "BluetoothResync.cs", "ResyncControl.cs", "UserStorage.cs", "AssemblyInfo.cs" }) files.Add(Path.Combine(sourceRoot, name));
+            foreach (string name in new[] { "EchoAwake.cs", "Setup.cs", "UserStorage.cs", "AssemblyInfo.cs" }) files.Add(Path.Combine(sourceRoot, name));
             CompilerResults result = compiler.CompileAssemblyFromFile(options, files.ToArray());
             foreach (CompilerError error in result.Errors) if (!error.IsWarning) Console.Error.WriteLine(error);
             Assert(!result.Errors.HasErrors, "private handoff probe builds");
@@ -215,7 +215,7 @@ class HandoffProbe {
         Assert(handoff.Length == 2 && handoff[0].StartsWith(trusted, StringComparison.OrdinalIgnoreCase) &&
             handoff[1].StartsWith(trusted, StringComparison.OrdinalIgnoreCase), "helper executable and working directory stay private");
         string source = Path.Combine(sandbox, "source (review) & files"); Directory.CreateDirectory(source);
-        foreach (string name in new[] { "EchoAwake.cs", "Setup.cs", "BluetoothResync.cs", "ResyncControl.cs", "UserStorage.cs", "AssemblyInfo.cs", "app.manifest", "LICENSE", "install.cmd" })
+        foreach (string name in new[] { "EchoAwake.cs", "Setup.cs", "UserStorage.cs", "AssemblyInfo.cs", "app.manifest", "LICENSE", "install.cmd" })
             File.Copy(Path.Combine(sourceRoot, name), Path.Combine(source, name));
         var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("ComSpec"), "/d /c \"\"" + Path.Combine(source, "install.cmd") + "\" --build-only\"") {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = sandbox
@@ -361,58 +361,17 @@ class HandoffProbe {
         Assert(legacyHost.LastArguments == "--log --device \"Kitchen speaker\"" && legacyHost.Running, "failed legacy uninstall restarts original selected output");
         SecurityAndSourceTests(sandbox, sourceRoot);
 
-        Assert(Marshal.SizeOf(typeof(BluetoothResync.Property)) == 24, "Bluetooth KS property layout");
-        Assert(!ResyncControl.Due(9999999, 0), "disabled interval never resyncs");
-        Assert(!ResyncControl.Due(59999, 1) && ResyncControl.Due(60000, 1), "resync uses the configured elapsed-time boundary");
-        Assert(!ResyncControl.Due(1799999, 30) && ResyncControl.Due(1800000, 30), "thirty-minute schedule boundary");
-        string requests = Path.Combine(sandbox, "requests"); Directory.CreateDirectory(requests);
-        Assert(ResyncControl.ReadMinutes(requests) == 0, "automatic reconnect is opt-in");
-        ResyncControl.Request(requests, "endpoint-a"); Assert(ResyncControl.Consume(requests, "endpoint-a"), "manual resync is consumed");
-        Assert(!ResyncControl.Consume(requests, "endpoint-a"), "manual resync is not repeated");
-        ResyncControl.Request(requests, "endpoint-a"); ResyncControl.Request(requests, "endpoint-a");
-        Assert(ResyncControl.Consume(requests, "endpoint-a") && !ResyncControl.Consume(requests, "endpoint-a"), "concurrent manual requests coalesce");
-        Assert(Directory.GetFiles(Path.Combine(requests, "archive", "resync-requests")).Length == 2, "processed requests are archived");
-        foreach (string value in new[] { "-1", "1441", "invalid", "1.5" })
-        {
-            File.WriteAllText(Path.Combine(requests, "resync-minutes.txt"), value);
-            bool rejected = false; try { ResyncControl.ReadMinutes(requests); } catch (InvalidDataException) { rejected = true; }
-            Assert(rejected, "invalid reconnect interval rejected");
-        }
-        var timerHost = new FakeHost();
-        var timerInstall = TestInstallation(Path.Combine(sandbox, "timer", "EchoAwake"), timerHost);
-        timerInstall.Install(Bytes("worker"), Bytes("setup"), "Offline timer output", true, "offline-endpoint", 30);
-        Assert(ResyncControl.ReadMinutes(timerInstall.Root) == 30, "installer saves reconnect interval");
-        timerHost.FailStart = true;
-        ExpectFailure(() => timerInstall.Install(Bytes("replacement"), Bytes("replacement"), "Offline timer output", true, "offline-endpoint", 60));
-        Assert(ResyncControl.ReadMinutes(timerInstall.Root) == 30, "failed update restores reconnect interval");
-        timerInstall.Install(Bytes("worker2"), Bytes("setup2"), "Offline timer output", true, "offline-endpoint");
-        Assert(ResyncControl.ReadMinutes(timerInstall.Root) == 30, "older installation callers preserve interval");
-        timerInstall.Install(Bytes("worker3"), Bytes("setup3"), "Offline timer output", true, "offline-endpoint", 0);
-        Assert(ResyncControl.ReadMinutes(timerInstall.Root) == 0, "automatic reconnect can be disabled");
-        var operations = new List<string>();
-        BluetoothResync.Perform(() => operations.Add("disconnect"), () => true, () => operations.Add("reconnect"), () => true, () => operations.Add("settle"));
-        Assert(String.Join(",", operations) == "disconnect,settle,reconnect", "resync operation ordering");
-        bool reconnected = false;
-        ExpectFailure(() => BluetoothResync.Perform(() => { }, () => { throw new IOException("query failed"); }, () => reconnected = true, () => true, () => { }));
-        Assert(reconnected, "reconnect attempted even if disconnect observation fails");
-        ResyncControl.Request(requests, "endpoint-b"); Assert(!ResyncControl.Consume(requests, "endpoint-a"), "requests cannot reconnect a different endpoint");
-        reconnected = false;
-        ExpectFailure(() => BluetoothResync.Perform(() => { throw new IOException("disconnect failed"); }, () => true, () => reconnected = true, () => true, () => { }));
-        Assert(reconnected, "reconnect attempted if disconnect itself reports an error");
-        string lockName;
-        using (var hash = System.Security.Cryptography.SHA256.Create())
-            lockName = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(Path.GetFullPath("lock-test.exe").ToUpperInvariant()))).Replace("-", "");
-        bool exclusive = false;
-        using (ResyncControl.AudioLease("lock-test.exe"))
-            try { using (File.Open(Path.Combine(UserStorage.MaintenanceDirectory(), "audio-" + lockName + ".lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } }
-            catch (IOException) { exclusive = true; }
-        Assert(exclusive, "installer and reconnect lease is exclusive");
-        bool unverified = false;
-        try { BluetoothResync.Perform(() => { }, () => false, () => { }, () => true, () => { }); } catch (InvalidOperationException) { unverified = true; }
-        Assert(unverified, "request success alone is not a verified reset");
-        bool timeout = false;
-        try { BluetoothResync.Perform(() => { }, () => true, () => { }, () => false, () => { }); } catch (TimeoutException) { timeout = true; }
-        Assert(timeout, "failed reconnection is reported");
+        var migrationHost = new FakeHost();
+        var migration = TestInstallation(Path.Combine(sandbox, "retired-settings", "EchoAwake"), migrationHost);
+        Directory.CreateDirectory(migration.Root);
+        File.WriteAllText(Path.Combine(migration.Root, "resync-minutes.txt"), "1");
+        File.WriteAllText(Path.Combine(migration.Root, "resync.request"), "old-request");
+        migrationHost.FailStart = true;
+        ExpectFailure(() => migration.Install(Bytes("worker"), Bytes("setup"), "Offline output", true));
+        Assert(File.ReadAllText(Path.Combine(migration.Root, "resync-minutes.txt")) == "1", "failed upgrade restores retired settings");
+        migration.Install(Bytes("worker"), Bytes("setup"), "Offline output", true);
+        Assert(!File.Exists(Path.Combine(migration.Root, "resync-minutes.txt")) && !File.Exists(Path.Combine(migration.Root, "resync.request")), "upgrade retires all reconnect triggers");
+        Assert(Directory.GetFiles(Path.Combine(migration.Root, "archive"), "retired-resync*", SearchOption.AllDirectories).Length >= 2, "reconnect triggers are archived");
         string workingDirectory = Environment.CurrentDirectory;
         try { NativeIntegration(sandbox); } finally { Environment.CurrentDirectory = workingDirectory; }
         Application.EnableVisualStyles();

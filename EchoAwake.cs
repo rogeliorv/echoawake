@@ -1,7 +1,7 @@
 using System;
 using System.IO;
-using System.Collections.Generic;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -36,7 +36,6 @@ static class EchoAwake
             [MarshalAs(UnmanagedType.IUnknown)] out object instance);
         [PreserveSig] int OpenPropertyStore(uint access, out IPropertyStore store);
         [PreserveSig] int GetId(out IntPtr id);
-        [PreserveSig] int GetState(out uint state);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -86,14 +85,66 @@ static class EchoAwake
     static void Check(int result) { Marshal.ThrowExceptionForHR(result); }
     static void Release(object value) { if (value != null) Marshal.ReleaseComObject(value); }
 
+    static readonly Queue<string> logQueue = new Queue<string>();
+    static bool logging;
     static void Log(string message)
     {
         if (logPath == null) return;
-        try { UserStorage.AppendLog(logPath, DateTime.Now.ToString("s") + " " + message); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        lock (logQueue)
+        {
+            if (logQueue.Count >= 32) return;
+            logQueue.Enqueue(DateTime.Now.ToString("s") + " " + message);
+            if (logging) return;
+            logging = true;
+            ThreadPool.QueueUserWorkItem(state => {
+                while (true)
+                {
+                    string entry;
+                    lock (logQueue)
+                    {
+                        if (logQueue.Count == 0) { logging = false; return; }
+                        entry = logQueue.Dequeue();
+                    }
+                    try { UserStorage.AppendLog(logPath, entry); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            });
+        }
     }
 
+    sealed class AudioScheduling : IDisposable
+    {
+        [DllImport("avrt.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr AvSetMmThreadCharacteristics(string taskName, out uint taskIndex);
+        [DllImport("avrt.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool AvRevertMmThreadCharacteristics(IntPtr handle);
+        readonly IntPtr handle;
+        internal AudioScheduling()
+        {
+            uint index; handle = AvSetMmThreadCharacteristics("Audio", out index);
+            Log(handle == IntPtr.Zero ? "MMCSS Audio unavailable; using normal scheduling" : "MMCSS Audio enabled");
+        }
+        public void Dispose() { if (handle != IntPtr.Zero) AvRevertMmThreadCharacteristics(handle); }
+    }
+
+    internal sealed class RenderHealth
+    {
+        internal long Underruns, MaxWakeGap;
+        internal uint MaxPadding;
+        long previous = -1;
+        internal void Observe(long milliseconds, uint padding, uint capacity)
+        {
+            if (padding > capacity) throw new IOException("Invalid audio buffer padding");
+            if (previous >= 0)
+            {
+                MaxWakeGap = Math.Max(MaxWakeGap, milliseconds - previous);
+                if (padding == 0) Underruns++;
+            }
+            previous = milliseconds; MaxPadding = Math.Max(MaxPadding, padding);
+        }
+    }
     static string FriendlyName(IDevice device)
     {
         IPropertyStore store = null;
@@ -193,20 +244,6 @@ static class EchoAwake
         return explicitName == null ? ReadSelection(directory) : new AudioOutput { Name = explicitName };
     }
 
-    internal static object ActivateDevice(string id, Guid iid)
-    {
-        IDeviceEnumerator enumerator = (IDeviceEnumerator)new DeviceEnumerator(); IDevice device = null;
-        try { Check(enumerator.GetDevice(id, out device)); object service; Check(device.Activate(ref iid, 23, IntPtr.Zero, out service)); return service; }
-        finally { Release(device); Release(enumerator); }
-    }
-
-    internal static uint DeviceState(string id)
-    {
-        IDeviceEnumerator enumerator = (IDeviceEnumerator)new DeviceEnumerator(); IDevice device = null;
-        try { Check(enumerator.GetDevice(id, out device)); uint state; Check(device.GetState(out state)); return state; }
-        finally { Release(device); Release(enumerator); }
-    }
-
     static IDevice SelectDevice(AudioOutput desired, bool list, out string selectedName)
     {
         AudioOutput[] outputs = Outputs();
@@ -229,6 +266,7 @@ static class EchoAwake
     {
         internal int Rate, Channels, Bits, BlockAlign;
         internal bool Float;
+        byte[] positive, negative;
 
         internal static SignalFormat Read(IntPtr format)
         {
@@ -251,6 +289,11 @@ static class EchoAwake
                 !(tag == 1 && (result.Bits == 16 || result.Bits == 24 || result.Bits == 32) ||
                   tag == 3 && (result.Bits == 32 || result.Bits == 64)))
                 throw new NotSupportedException("Unsupported endpoint mix format");
+            if (result.Float)
+            {
+                result.positive = result.Bits == 32 ? BitConverter.GetBytes(1 / 32768.0f) : BitConverter.GetBytes(1 / 32768.0);
+                result.negative = result.Bits == 32 ? BitConverter.GetBytes(-1 / 32768.0f) : BitConverter.GetBytes(-1 / 32768.0);
+            }
             return result;
         }
 
@@ -262,8 +305,7 @@ static class EchoAwake
             for (long f = firstPulse; f < frames; f += period)
             {
                 int sign = ((firstFrame + f) / period) % 2 == 0 ? 1 : -1;
-                byte[] sample = null;
-                if (Float) sample = Bits == 32 ? BitConverter.GetBytes(sign / 32768.0f) : BitConverter.GetBytes(sign / 32768.0);
+                byte[] sample = sign > 0 ? positive : negative;
                 int integer = sign * (1 << (Bits - 16));
                 for (int channel = 0; channel < Channels; channel++)
                     for (int b = 0; b < sampleBytes; b++)
@@ -272,11 +314,12 @@ static class EchoAwake
         }
     }
 
-    static bool Play(IDevice device, int resyncMinutes, string endpointId)
+    static void Play(IDevice device)
     {
         IAudioClient client = null;
         IRenderClient render = null;
         IntPtr mixFormat = IntPtr.Zero;
+        using (var scheduling = new AudioScheduling())
         using (var ready = new AutoResetEvent(false))
         {
             try
@@ -298,33 +341,26 @@ static class EchoAwake
                 byte[] signal = new byte[checked((int)capacity * format.BlockAlign)];
                 long frame = 0;
                 Write(render, format, signal, capacity, ref frame);
+                var age = Stopwatch.StartNew(); var health = new RenderHealth(); long nextReport = 60000;
                 Check(client.Start());
-                var age = Stopwatch.StartNew(); long nextCheck = 0; bool requestError = false;
                 Log("WASAPI started: " + format.Rate + " Hz, " + format.Channels + " channels, " +
                     format.Bits + "-bit " + (format.Float ? "float" : "PCM") + ", buffer " +
                     (1000.0 * capacity / format.Rate).ToString("F1", System.Globalization.CultureInfo.InvariantCulture) + " ms");
                 while (true)
                 {
-                    if (age.ElapsedMilliseconds >= nextCheck)
-                    {
-                        nextCheck = age.ElapsedMilliseconds + 1000;
-                        bool manual = false;
-                        try { manual = ResyncControl.Consume(AppDomain.CurrentDomain.BaseDirectory, endpointId); requestError = false; }
-                        catch (Exception error)
-                        {
-                            if (!(error is IOException || error is UnauthorizedAccessException)) throw;
-                            if (!requestError) Log("Manual resync request could not be read: " + error.Message);
-                            requestError = true;
-                        }
-                        if (manual || ResyncControl.Due(age.ElapsedMilliseconds, resyncMinutes))
-                        { Log("Bluetooth audio resync requested: " + (manual ? "manual" : "timer")); return true; }
-                    }
                     if (!ready.WaitOne(5000)) throw new IOException("Audio event stalled for 5 seconds");
                     uint padding;
                     Check(client.GetCurrentPadding(out padding));
-                    if (padding > capacity) throw new IOException("Invalid audio buffer padding");
+                    health.Observe(age.ElapsedMilliseconds, padding, capacity);
                     uint available = capacity - padding;
                     if (available != 0) Write(render, format, signal, available, ref frame);
+                    if (logPath != null && age.ElapsedMilliseconds >= nextReport)
+                    {
+                        nextReport = age.ElapsedMilliseconds + 60000;
+                        Log("render health: elapsed " + age.ElapsedMilliseconds + " ms; max observed local padding " +
+                            (1000.0 * health.MaxPadding / format.Rate).ToString("F1", System.Globalization.CultureInfo.InvariantCulture) +
+                            " ms; empty-buffer observations " + health.Underruns + "; max wake gap " + health.MaxWakeGap + " ms; Bluetooth delay unmeasured");
+                    }
                 }
             }
             finally
@@ -347,21 +383,25 @@ static class EchoAwake
         frame += frames;
     }
 
+    internal static int RecoveryDelay(bool attempted, long uptime, ref int quickRetries)
+    {
+        if (uptime >= 60000) quickRetries = 0;
+        if (attempted && quickRetries < 2) { quickRetries++; return 250; }
+        return 10000;
+    }
     [MTAThread]
     static int Main(string[] args)
     {
         string match = null;
-        bool list = false, resyncNow = false;
+        bool list = false;
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--device" && i + 1 < args.Length) match = args[++i];
             else if (args[i] == "--list") list = true;
             else if (args[i] == "--log") logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "EchoAwake.log");
-            else if (args[i] == "--resync-now") resyncNow = true;
-            else { Console.Error.WriteLine("usage: EchoAwake [--device <text>] [--log] [--list] [--resync-now]"); return 2; }
+            else { Console.Error.WriteLine("usage: EchoAwake [--device <text>] [--log] [--list]"); return 2; }
         }
         if (match != null && String.IsNullOrWhiteSpace(match)) { Console.Error.WriteLine("--device needs a nonempty output name."); return 2; }
-        if (resyncNow && (match != null || list)) { Console.Error.WriteLine("Use --resync-now on its own for the saved output."); return 2; }
         if (list)
         {
             try
@@ -383,74 +423,17 @@ static class EchoAwake
         bool created;
         using (new Mutex(true, @"Local\EchoAwake", out created))
         {
-            if (resyncNow)
-            {
-                try
-                {
-                    string executable = System.Reflection.Assembly.GetExecutingAssembly().Location;
-                    if (!created && !ResyncControl.WorkerAtPath(executable)) throw new IOException("Another copy of EchoAwake is running from a different folder.");
-                    AudioOutput[] outputs = Outputs(); int index = SelectOutput(outputs, ReadSelection(AppDomain.CurrentDomain.BaseDirectory));
-                    if (index < 0 || !BluetoothResync.Supported(outputs[index].Id)) throw new NotSupportedException("The saved Bluetooth output is unavailable or does not support reconnect.");
-                    ResyncControl.Request(AppDomain.CurrentDomain.BaseDirectory, outputs[index].Id);
-                    Console.WriteLine("Bluetooth audio resync requested.");
-                }
-                catch (Exception error)
-                {
-                    if (!(error is IOException || error is InvalidDataException || error is ExternalException || error is UnauthorizedAccessException || error is NotSupportedException)) throw;
-                    Console.Error.WriteLine(error.Message); Log("Resync request failed: " + error.Message); return 1;
-                }
-            }
             if (!created) return 0;
-            string blockedResyncId = null;
+            int quickRetries = 0;
             while (true)
             {
-                IDevice device = null;
+                IDevice device = null; bool attempted = false; var uptime = Stopwatch.StartNew();
                 try
                 {
                     string name;
                     AudioOutput desired = ResolveSelection(AppDomain.CurrentDomain.BaseDirectory, match);
                     device = SelectDevice(desired, false, out name);
-                    if (device != null)
-                    {
-                        IntPtr pointer; Check(device.GetId(out pointer)); string id;
-                        try { id = Marshal.PtrToStringUni(pointer); } finally { Marshal.FreeCoTaskMem(pointer); }
-                        int minutes = 0;
-                        try { minutes = ResyncControl.ReadMinutes(AppDomain.CurrentDomain.BaseDirectory); }
-                        catch (Exception error)
-                        {
-                            if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException)) throw;
-                            Log("Automatic resync disabled: " + error.Message);
-                        }
-                        if (blockedResyncId == id || match != null) minutes = 0;
-                        if (minutes > 0)
-                            try
-                            {
-                                if (!BluetoothResync.Supported(id)) throw new NotSupportedException("This driver does not support targeted Bluetooth audio reconnects.");
-                            }
-                            catch (Exception error)
-                            {
-                                if (!(error is ExternalException || error is UnauthorizedAccessException || error is NotSupportedException)) throw;
-                                blockedResyncId = id; minutes = 0; Log("Automatic resync disabled for this output: " + error.Message);
-                            }
-                        Log("playing on " + name + "; automatic resync: " + minutes + " minutes");
-                        if (Play(device, minutes, id))
-                        {
-                            try
-                            {
-                                using (ResyncControl.AudioLease(System.Reflection.Assembly.GetExecutingAssembly().Location)) BluetoothResync.Reset(id); blockedResyncId = null;
-                                Log("Bluetooth audio resync verified: disconnected and reconnected " + name);
-                                try { ResyncControl.Consume(AppDomain.CurrentDomain.BaseDirectory, id); }
-                                catch (IOException) { }
-                                catch (UnauthorizedAccessException) { }
-                            }
-                            catch (Exception error)
-                            {
-                                if (!(error is ExternalException || error is UnauthorizedAccessException || error is NotSupportedException || error is TimeoutException || error is InvalidOperationException || error is IOException)) throw;
-                                blockedResyncId = id; Log("Bluetooth audio resync failed; automatic retries disabled for this output: " + error.Message);
-                            }
-                            Thread.Sleep(1000); continue;
-                        }
-                    }
+                    if (device != null) { attempted = true; Log("playing on " + name); Play(device); }
                 }
                 catch (Exception error)
                 {
@@ -458,7 +441,7 @@ static class EchoAwake
                     Log("audio recovery: " + error.Message + " (0x" + error.HResult.ToString("X8") + ")");
                 }
                 finally { Release(device); }
-                Thread.Sleep(10000);
+                Thread.Sleep(RecoveryDelay(attempted, uptime.ElapsedMilliseconds, ref quickRetries));
             }
         }
     }

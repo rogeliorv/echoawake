@@ -88,6 +88,19 @@ static class UserStorage
         catch { file.Dispose(); throw; }
     }
 
+    internal static IDisposable AcquireAudioLease(string executable)
+    {
+        string name;
+        using (var hash = System.Security.Cryptography.SHA256.Create())
+            name = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(Path.GetFullPath(executable).ToUpperInvariant()))).Replace("-", "");
+        string path = Path.Combine(UserStorage.MaintenanceDirectory(), "audio-" + name + ".lock");
+        var age = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) { if (age.ElapsedMilliseconds >= 35000) throw; System.Threading.Thread.Sleep(100); }
+        }
+    }
     internal static void AppendLog(string path, string message)
     {
         using (SafeFileHandle handle = CreateFile(path, 0x40000080, 1, IntPtr.Zero, 4, 0x200080, IntPtr.Zero))
